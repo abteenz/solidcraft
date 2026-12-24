@@ -22821,3 +22821,183 @@ fn a_balls_hollow_stays_unless_a_face_moves_over_it() {
         assert_eq!(b.counts().unwrap()[0], faces, "{what}");
     }
 }
+
+/// A prism `high` with the convex outline `corners` (counter-clockwise), every corner rounded
+/// `r[i]` (a corner's round may turn more than half a circle: the outline is the hull of the
+/// circles `r[i]` about `centres[i]`), and the middle of each side `i` to `i + 1` at half height.
+fn hull_prism(centres: &[[f64; 2]], r: &[f64], high: f64) -> (Body, Vec<[f64; 3]>) {
+    use crate::sweep::{extrude, Curve, DraftCorner};
+    let n = centres.len();
+    let next = |i: usize| (i + 1) % n;
+    // the outward normal of the side from circle i to the next, and its tangent points
+    let normal = |i: usize| {
+        let (a, b) = (centres[i], centres[next(i)]);
+        let d = [b[0] - a[0], b[1] - a[1]];
+        let l2 = d[0] * d[0] + d[1] * d[1];
+        let s = r[i] - r[next(i)];
+        let c = (l2 - s * s).sqrt();
+        [(d[0] * s + d[1] * c) / l2, (d[1] * s - d[0] * c) / l2]
+    };
+    let on = |i: usize, m: [f64; 2]| [centres[i][0] + r[i] * m[0], centres[i][1] + r[i] * m[1]];
+    let at = |p: [f64; 2]| [p[0], p[1], 0.0];
+    let (mut outline, mut middles) = (Vec::new(), Vec::new());
+    for i in 0..n {
+        let (before, m) = (normal((i + n - 1) % n), normal(i));
+        // the round at circle i, from the side before it to this one, turning left
+        let turn = det::atan2(
+            before[0] * m[1] - before[1] * m[0],
+            before[0] * m[0] + before[1] * m[1],
+        );
+        let turn = if turn <= 0.0 { turn + 2.0 * PI } else { turn };
+        outline.push(Curve::Arc {
+            center: at(centres[i]),
+            axis: [0.0, 0.0, 1.0],
+            reference: at(before),
+            radius: r[i],
+            start: 0.0,
+            end: turn,
+        });
+        let (p, q) = (on(i, m), on(next(i), m));
+        outline.push(Curve::Line {
+            start: at(p),
+            end: at(q),
+        });
+        middles.push([(p[0] + q[0]) / 2.0, (p[1] + q[1]) / 2.0, high / 2.0]);
+    }
+    let b = extrude(
+        &outline,
+        [0.0, 0.0, 1.0],
+        high,
+        0.0,
+        DraftCorner::Curvature,
+        true,
+    )
+    .unwrap();
+    (b, middles)
+}
+
+/// A side of a rounded triangle, pentagon or hexagon moves alone with its two rounds: the sides
+/// beside it lie at an angle to the move, so they stay and the rounds roll along them. A flat
+/// side between two rounds reads as a round itself ([`crate::blend::identify_fillet`]), and
+/// taken for one it carried the next round and side with it, so that the whole part slid and
+/// its volume did not change. A regular `n`-gon with sharp sides `l`, exterior angle `e`, moved
+/// by `d`: each end of the side runs in by `d / tan e`, so the section gains
+/// `l d - d² / tan e`, and the rounds' corners take off the same as before.
+#[test]
+fn a_side_of_a_rounded_polygon_moves_alone_between_its_neighbours() {
+    all_fixes();
+    let (l, r, high) = (30.0, 3.0, 8.0);
+    for n in [3_u8, 5, 6] {
+        let e = 2.0 * PI / f64::from(n);
+        let (se, ce) = det::sin_cos(e);
+        let (sh, ch) = det::sin_cos(e / 2.0);
+        // the round's centre stands r inside both sides: on the corner's radius, less r / cos(e/2)
+        let from_centre = l / (2.0 * sh) - r / ch;
+        let centres: Vec<[f64; 2]> = (0..n)
+            .map(|i| {
+                let (s, c) = det::sin_cos(e * f64::from(i));
+                [from_centre * c, from_centre * s]
+            })
+            .collect();
+        for d in [-2.0, 1.5] {
+            let (b, middles) = hull_prism(&centres, &vec![r; usize::from(n)], high);
+            let v0 = volume(&b);
+            let o = order(&b);
+            let side = through(&b, &o, middles[0]);
+            offset_faces(&b, &o, &[side], d).unwrap();
+            let want = v0 + high * (l * d - d * d * ce / se);
+            let got = volume(&b);
+            assert!(rel(got, want) < 1e-9, "{n} sides, d {d}: {got} vs {want}");
+            assert_eq!(b.counts().unwrap()[0], 2 * usize::from(n) + 2, "{n} {d}");
+            b.check_solid().unwrap();
+        }
+    }
+}
+
+/// A link's side moves in and its round ends stay (solidcraft#37278), also where its two sides
+/// are square to each other, so that the move keeps the other side's plane: the large end turns
+/// 270 degrees and rounds no corner between the sides, and the small one stays with it. The
+/// move takes off the strip `d` deep along the side and half of each round's segment `d` deep.
+#[test]
+fn a_link_s_round_ends_stay_when_its_side_moves() {
+    all_fixes();
+    let high = 8.0;
+    let half = |r: f64, d: f64| {
+        let w = (r * r - (r - d) * (r - d)).sqrt();
+        (r * r * det::atan2(w, r - d) - (r - d) * w) / 2.0
+    };
+    for (a, c, l) in [
+        (12.0, 4.0, 8.0 * 2.0_f64.sqrt()),
+        (40.0, 5.0, 35.0 * 2.0_f64.sqrt()),
+        (10.0, 3.0, 49.5),
+        (6.0, 6.0, 40.0),
+    ] {
+        for d in [0.5, 1.5] {
+            let (b, middles) = hull_prism(&[[0.0, 0.0], [l, 0.0]], &[a, c], high);
+            let v0 = volume(&b);
+            let o = order(&b);
+            let side = through(&b, &o, middles[0]);
+            offset_faces(&b, &o, &[side], -d).unwrap();
+            let long = (l * l - (a - c) * (a - c)).sqrt();
+            let want = v0 - high * (long * d + half(a, d) + half(c, d));
+            let got = volume(&b);
+            assert!(rel(got, want) < 1e-9, "{a} {c} {l}, d {d}: {got} vs {want}");
+            b.check_solid().unwrap();
+        }
+    }
+}
+
+/// A side of a block with rounded corners moves over a separate piece, or back over a closed
+/// hollow, whole: no face crosses another, and the piece is part of the block then, the hollow
+/// gone, as with a sharp block (solidcraft#37378). A move that stops short changes neither. The
+/// block is `l` x 30 x 20 with corners of radius 4: `20 (30 l - (4 - pi) 16)`; the piece and the
+/// hollow are cubes of 4.
+#[test]
+fn a_side_with_rounded_corners_moved_over_a_whole_piece_or_hollow_leaves_one_block() {
+    all_fixes();
+    let block = |l: f64| 20.0 * (30.0 * l - (4.0 - PI) * 16.0);
+    let cube = |x: f64| make_box([x, 13.0, 8.0], [4.0; 3]).unwrap();
+    for (what, at, op, d, want) in [
+        (
+            "short of the piece",
+            46.0,
+            crate::BooleanOp::Union,
+            3.0,
+            block(43.0) + 64.0,
+        ),
+        (
+            "over the piece",
+            46.0,
+            crate::BooleanOp::Union,
+            15.0,
+            block(55.0),
+        ),
+        (
+            "short of the hollow",
+            30.0,
+            crate::BooleanOp::Subtract,
+            -2.0,
+            block(38.0) - 64.0,
+        ),
+        (
+            "back over the hollow",
+            30.0,
+            crate::BooleanOp::Subtract,
+            -15.0,
+            block(25.0),
+        ),
+    ] {
+        let centres = [[4.0, 4.0], [36.0, 4.0], [36.0, 26.0], [4.0, 26.0]];
+        let (b, middles) = hull_prism(&centres, &[4.0; 4], 20.0);
+        let b = crate::boolean::boolean(b, cube(at), op).unwrap().unwrap();
+        let o = order(&b);
+        let side = through(&b, &o, middles[1]);
+        offset_faces(&b, &o, &[side], d).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        b.check_solid().unwrap();
+        assert!(
+            rel(volume(&b), want) < 1e-9,
+            "{what}: {} not {want}",
+            volume(&b)
+        );
+    }
+}
