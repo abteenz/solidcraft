@@ -5292,7 +5292,7 @@ impl OffsetFacesExecutive {
     ///
     /// Where no plan can be made, or the stretch leaves no valid solid or crosses another face
     /// (it reaches a hole, a slot or a boss on a face round it), and for any other move, the
-    /// move is [`Self::offset_faces_editing`], as before. Not in the fork.
+    /// move is [`Self::offset_faces_or_leave_rounds`], as before. Not in the fork.
     ///
     /// # Errors
     ///
@@ -5317,7 +5317,7 @@ impl OffsetFacesExecutive {
             _ => None,
         };
         let plan = match along {
-            Some((face, t)) => match Self::classify(k, b, face, t, tol) {
+            Some((face, t)) => match self.planned(k, b, face, t, tol) {
                 Err(e) if stopped(&e) => return Err(e),
                 // (a move that cannot be planned is the ordinary edit's)
                 Err(_) => None,
@@ -5338,6 +5338,97 @@ impl OffsetFacesExecutive {
             }
         }
         self.offset_faces_or_leave_rounds(k, b, faces, distance)
+    }
+
+    /// The stretch [`Self::classify`] finds for `face` moved by `t`, or `None` where a round beside the
+    /// face is one that stays ([`Self::a_round_end_stays`]).
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::classify`]; a cancel or the work limit spent on the rounds.
+    fn planned(
+        &mut self,
+        k: &mut Kernel,
+        b: &mut Brep,
+        face: FaceId,
+        t: crate::math::Vec3,
+        tol: f64,
+    ) -> Result<Option<Result<stretch::Stretch, stretch::pieces::Pieces>>> {
+        let plan = Self::classify(k, b, face, t, tol)?;
+        if plan.is_some() && self.a_round_end_stays(k, b, face, tol)? {
+            return Ok(None);
+        }
+        Ok(plan)
+    }
+
+    /// Whether a round beside `face` rounds no corner between two faces, so that it stays where
+    /// it is when `face` moves, as [`Self::collect`] leaves it (tangency-labs/solidcraft#37278):
+    /// a link's large end ([`Recognised::EndOfLink`]), or the small end of a link whose large end
+    /// a cut has parted from the face ([`small_end_of_cut_link`]). The body is left as it is. A
+    /// round that cannot be read is none.
+    ///
+    /// # Errors
+    ///
+    /// A cancel or the work limit spent.
+    fn a_round_end_stays(
+        &mut self,
+        k: &mut Kernel,
+        b: &mut Brep,
+        face: FaceId,
+        tol: f64,
+    ) -> Result<bool> {
+        let options = IdentifyFilletOptions {
+            tol_3d: tol,
+            tangency_tol_deg: TANGENCY_TOL_DEG,
+            require_tangent: true,
+            require_manifold: true,
+            want_min_max_radii: false,
+        };
+        let met = self.trimmed;
+        let mut stays = false;
+        for e in face_edges(b, face)? {
+            let read = b.with_rollback(
+                |b| -> Result<bool> {
+                    if !edge::is_manifold(b, e)?
+                        || !edge::is_tangent_edge(k, b, e, TANGENCY_TOL_DEG, false)?
+                    {
+                        return Ok(false);
+                    }
+                    let Some(beside) = face_across(b, e, face)? else {
+                        return Ok(false);
+                    };
+                    let id = identify_along(k, b, beside, e, &options)?;
+                    if id.is_fillet {
+                        return Ok(matches!(
+                            Self::recognised(k, b, beside, &id, tol)?,
+                            Recognised::EndOfLink(_)
+                        ));
+                    }
+                    let Some((round, id)) = self.trimmed_beside(k, b, beside, &[face], &options)?
+                    else {
+                        return Ok(false);
+                    };
+                    match Self::recognised(k, b, round, &id, tol)? {
+                        Recognised::EndOfLink(_) => Ok(true),
+                        Recognised::Blend(followed, _) => {
+                            small_end_of_cut_link(k, b, &followed, tol)
+                        }
+                        Recognised::NoEdge | Recognised::Unsupported(_) => Ok(false),
+                    }
+                },
+                |_| false,
+            );
+            match read {
+                Err(e) if stopped(&e) => return Err(e),
+                Ok(true) => {
+                    stays = true;
+                    break;
+                }
+                Ok(false) | Err(_) => {}
+            }
+        }
+        self.trimmed = met;
+        Ok(stays)
     }
 
     /// The stretch that moves `face` by `t`, chosen from the geometry: rigid where every
@@ -5457,7 +5548,7 @@ impl OffsetFacesExecutive {
             };
         }
         if let Some(t) = motion.translation() {
-            if let Some(plan) = Self::classify(k, b, face, t, tol)? {
+            if let Some(plan) = self.planned(k, b, face, t, tol)? {
                 let editing = b.editing_enabled();
                 b.set_editing_enabled(true);
                 let r = self.stretch(k, b, &plan);

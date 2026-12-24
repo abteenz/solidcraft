@@ -512,6 +512,8 @@ fn plan(k: &Kernel, b: &mut Brep, face: FaceId, t: Vec3, tol: f64) -> Result<Opt
 ///
 /// Those of the geometry transforms, the extensions, the trims and the validity check.
 pub(crate) fn apply(k: &mut Kernel, b: &mut Brep, pieces: &Pieces) -> Result<bool> {
+    let moved: Vec<FaceId> = pieces.faces.iter().map(|&(f, _)| f).collect();
+    let from = super::box_of(k, b, &moved)?;
     for &(f, r) in &pieces.grow {
         if !grow_toward(k, b, f, r)? {
             return Ok(false);
@@ -553,11 +555,15 @@ pub(crate) fn apply(k: &mut Kernel, b: &mut Brep, pieces: &Pieces) -> Result<boo
         return Ok(false);
     }
     // (solidcraft#34093) the faces that moved or grew, tested as a rigid stretch's are
-    let mut reaching: Vec<FaceId> = pieces.faces.iter().map(|&(f, _)| f).collect();
+    let mut reaching = moved.clone();
     for &(f, _) in &pieces.grow {
         if !reaching.contains(&f) {
             reaching.push(f);
         }
+    }
+    let swept = from.union(&super::box_of(k, b, &moved)?);
+    if super::sweeps_another_skin(k, b, &moved, &swept, b.tolerance())? {
+        return Ok(false);
     }
     Ok(!crate::offset::offset_executive::breakthrough::faces_break_through(k, b, &reaching)?)
 }
