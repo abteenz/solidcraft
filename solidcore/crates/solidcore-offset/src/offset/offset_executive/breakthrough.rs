@@ -1185,10 +1185,52 @@ pub(super) fn material_past_swallowed_skins(
             return Ok(None);
         }
     }
-    if skins_meet(kernel, result, sides)? {
+    if skins_meet(kernel, result, |f| sides.get(&f).map(|s| s.skin))? {
         return Ok(None);
     }
     Ok(Some(material(winding)))
+}
+
+/// Whether every closed skin of `b` still lies in the region it is recorded in, clear of the
+/// others, after faces of `b` were moved in place. A face moved past a separate piece or a
+/// hollow whole crosses none of its faces ([`faces_break_through`] finds nothing), and the piece
+/// would be left as a hollow in the block (#37378): [`p6::misplaced_skins`] names it. `false`
+/// where it cannot be told.
+///
+/// # Errors
+/// Those of the region query and of [`skins_meet`], cancellation and unported dependencies.
+pub(in crate::offset) fn skins_in_place(kernel: &mut Kernel, b: &mut Brep) -> Result<bool> {
+    if bp1::regions(b, None)?.len() <= 2 {
+        return Ok(true);
+    }
+    let Some(depth) = region_depths(b)? else {
+        return Ok(false);
+    };
+    // each face's skin, by the shell on the side nearer the infinite region
+    let mut skins: BTreeMap<FaceId, ShellId> = BTreeMap::new();
+    for f in bp1::faces(b, None)? {
+        let mut outer: Option<(usize, ShellId)> = None;
+        for fu in <[_; 2]>::from(face_p2::faceuses(b, f)?)
+            .into_iter()
+            .flatten()
+        {
+            let Some(shell) = b.faceuse(fu)?.shell else {
+                return Ok(false);
+            };
+            let Some(&deep) = b.shell(shell)?.region.and_then(|r| depth.get(&r)) else {
+                return Ok(false);
+            };
+            if outer.is_none_or(|(least, _)| deep < least) {
+                outer = Some((deep, shell));
+            }
+        }
+        let Some((_, shell)) = outer else {
+            return Ok(false);
+        };
+        skins.insert(f, shell);
+    }
+    let moves = ignored(p6::misplaced_skins(kernel, b, &depth))?.flatten();
+    Ok(moves.is_some_and(|m| m.is_empty()) && !skins_meet(kernel, b, |f| skins.get(&f).copied())?)
 }
 
 /// Puts each skin of `result` left outside the region it lies in into it
@@ -1213,7 +1255,7 @@ fn nest_loose_skins(
     if moves.is_empty() {
         return Ok(true);
     }
-    if skins_meet(kernel, result, sides)? {
+    if skins_meet(kernel, result, |f| sides.get(&f).map(|s| s.skin))? {
         return Ok(false);
     }
     p6::place_skins(kernel, result, &moves)?;
@@ -1238,7 +1280,7 @@ fn material(winding: BTreeMap<RegionId, i32>) -> Vec<RegionId> {
 fn skins_meet(
     kernel: &Kernel,
     built: &mut Brep,
-    sides: &BTreeMap<FaceId, VoidSide>,
+    skin_of: impl Fn(FaceId) -> Option<ShellId>,
 ) -> Result<bool> {
     let at: Vec<f64> = (0..32u8).map(|i| (f64::from(i) + 0.47) / 32.0).collect();
     let tol = built.tolerance();
@@ -1247,7 +1289,7 @@ fn skins_meet(
     let mut faces: Vec<(ShellId, FaceId, Surface, Extent3d)> = Vec::new();
     for f in bp1::faces(built, None)? {
         kernel.check_cancelled(OP_WINDING)?;
-        let Some(skin) = sides.get(&f).map(|s| s.skin) else {
+        let Some(skin) = skin_of(f) else {
             return Ok(true);
         };
         let surface = built.face(f)?.surface.clone();

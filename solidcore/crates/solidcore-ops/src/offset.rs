@@ -1163,9 +1163,8 @@ fn transform_face_once(
             Err(e) => return Ok(Err(status(e, &in_order(order)))),
         };
         // the construction chosen from the geometry ([`OffsetFacesExecutive::transform_following`]):
-        // the face and its rounds as one piece where the move classifies as a stretch, the
-        // face alone where it has no rounds to follow, the rounds taken off and put back
-        // otherwise
+        // the face alone where that builds, else the face and its rounds as one piece where the
+        // move classifies as a stretch, else the rounds taken off and put back
         let mut exec = OffsetFacesExecutive::new();
         if let Err(e) = exec.transform_following(k, b, picked, &motion, surface) {
             return Ok(Err(status(e, &in_order(order))));

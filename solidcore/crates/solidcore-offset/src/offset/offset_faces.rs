@@ -5284,9 +5284,11 @@ impl OffsetFacesExecutive {
     /// the rounds and corners on it as one rigid piece ([`stretch`]): the face and those rounds
     /// only translate, which is the body the ordinary edit gives where it builds, and the one a
     /// block's side under a top rim rounded all round needs, whose rounds cannot come off.
-    /// Where the plan cannot be made, or the stretch leaves no valid solid or crosses another
-    /// face (it reaches a hole, a slot or a boss on a face round it), and for any other move,
-    /// the move is [`Self::offset_faces_or_leave_rounds`], as before. Not in the fork.
+    /// Where the plan cannot be made, a round beside the face stays
+    /// ([`Self::a_round_end_stays`]), or the stretch leaves no valid solid, crosses another face
+    /// (it reaches a hole, a slot or a boss on a face round it) or passes a separate piece or a
+    /// hollow whole, and for any other move, the move is [`Self::offset_faces_or_leave_rounds`],
+    /// as before. Not in the fork.
     ///
     /// # Errors
     ///
@@ -5436,7 +5438,7 @@ impl OffsetFacesExecutive {
             Ok(true) => Ok(()),
             Ok(false) => Err(self.refuse(
                 OffsetFacesRefusal::Unsupported,
-                "the face and the rounds on it, moved as one piece, left no valid solid (the move carries the face through another face of the body)",
+                "the face and the rounds on it, moved as one piece, left no valid solid (the move carries the face through another face, or over another piece, of the body)",
                 None,
             )),
             Err(e) => Err(e),
@@ -5457,8 +5459,9 @@ impl OffsetFacesExecutive {
     ///   on it as one rigid piece ([`stretch`]);
     /// - a face with no tangent blend to follow moves alone by the local operation, as it
     ///   always has;
-    /// - any other move is [`Self::move_onto`]: the rounds come off, the face moves and the
-    ///   rounds go back on (a top turned with its rim).
+    /// - any other move, and a stretch that leaves no valid body (it passes a separate piece
+    ///   whole), is [`Self::move_onto`]: the rounds come off, the face moves and the rounds go
+    ///   back on (a top turned with its rim). That failing too, the stretch's refusal stands.
     ///
     /// On failure the B-rep is left in an unspecified state: work on a copy.
     ///
@@ -5500,28 +5503,72 @@ impl OffsetFacesExecutive {
             require_manifold: true,
             want_min_max_radii: false,
         };
-        // a face that cannot be read as a round is none (the move as below)
-        let round = match identify_fillet(k, b, face, &options) {
-            Ok(id) => id.is_fillet,
-            Err(e) if e.is_unported_or_cancelled() => return Err(e),
-            Err(_) => false,
-        };
+        // a face that cannot be read as a round is none (the move as below), nor is a flat side
+        // between two rounds, which reads as a round of the two
+        let flat = matches!(
+            crate::topology::face::p2::surface(b, face)?.map(Surface::kind),
+            Some(SurfaceKind::Plane(_))
+        );
+        let round = !flat
+            && match identify_fillet(k, b, face, &options) {
+                Ok(id) => id.is_fillet,
+                Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                Err(_) => false,
+            };
         if round {
             return match refused {
                 Some(e) => Err(e),
                 None => local_operation_simple(k, b, &[face], vec![surface]),
             };
         }
-        if let Some(t) = motion.translation() {
-            if let Some(plan) = self.planned(k, b, face, t, tol)? {
-                let editing = b.editing_enabled();
-                b.set_editing_enabled(true);
-                let r = self.stretch(k, b, &plan);
-                b.set_editing_enabled(editing);
-                b.refresh_cached_topology();
-                return r;
+        let plan = match motion.translation() {
+            Some(t) => self.planned(k, b, face, t, tol)?,
+            None => None,
+        };
+        let Some(plan) = plan else {
+            return self.transform_with_rounds_off(k, b, face, surface, refused);
+        };
+        let editing = b.editing_enabled();
+        b.set_editing_enabled(true);
+        let r = self.stretch(k, b, &plan);
+        b.set_editing_enabled(editing);
+        b.refresh_cached_topology();
+        let no_stretch = match r {
+            Err(e) if !stopped(&e) => e,
+            r => return r,
+        };
+        // the body is as it came in: the other construction, held to what the stretch is
+        let (refusal, reason) = (self.refusal, self.reason.clone());
+        match self
+            .transform_with_rounds_off(k, b, face, surface, refused)
+            .and_then(|()| crate::topology::brep::p2::is_manifold_solid(b))
+        {
+            Ok(true) => Ok(()),
+            Err(e) if stopped(&e) => Err(e),
+            Ok(false) | Err(_) => {
+                self.refusal = refusal;
+                self.reason = reason;
+                self.followed = 0;
+                Err(no_stretch)
             }
         }
+    }
+
+    /// The last construction of [`Self::transform_following`]: [`Self::move_onto`] where rounds
+    /// follow `face`, else the move alone, or `refused` where that was tried.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::move_onto`] and of the local operation; `refused`.
+    fn transform_with_rounds_off(
+        &mut self,
+        k: &mut Kernel,
+        b: &mut Brep,
+        face: FaceId,
+        surface: Surface,
+        refused: Option<SolidError>,
+    ) -> Result<()> {
+        let tol = b.tolerance();
         // the blends that would follow; where they cannot be told, none (the move alone, as
         // before the rounds followed)
         let follows = match self.collect(k, b, &[face], tol) {
@@ -5548,7 +5595,8 @@ impl OffsetFacesExecutive {
                 };
                 if crate::offset::offset_executive::breakthrough::faces_break_through(
                     k, b, &reaching,
-                )? {
+                )? || !crate::offset::offset_executive::breakthrough::skins_in_place(k, b)?
+                {
                     // nothing followed: the move is refused, and the caller drops this copy
                     self.followed = 0;
                     return Err(self.refuse(
@@ -7874,14 +7922,12 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
     use super::*;
-    // named here, not through `super`: main imports it there and this branch does not
     use crate::blend::fillet_executive::api::fillet_edges;
     use crate::boolean::api_brep::boolean_union;
     use crate::geom::attribute::AttributeStore;
     use crate::math::{Point3, Vec3};
     use crate::primitive::api_primitives::{create_box, create_cylinder};
     use crate::topology::vertex;
-    use crate::topology::EdgeuseId;
 
     /// The codes of `e`'s mark (empty without one).
     fn codes(b: &Brep, e: EntityRef) -> Vec<i64> {
