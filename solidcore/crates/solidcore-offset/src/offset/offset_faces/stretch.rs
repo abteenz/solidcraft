@@ -455,8 +455,19 @@ pub(super) fn apply(k: &mut Kernel, b: &mut Brep, stretch: &Stretch) -> Result<b
         .chain(&stretch.growing)
         .copied()
         .collect();
+    let changed: Vec<EdgeId> = stretch
+        .moved_edges
+        .iter()
+        .chain(&stretch.runners)
+        .copied()
+        .collect();
     Ok(
-        !crate::offset::offset_executive::breakthrough::faces_break_through(k, b, &reaching)?
+        !crate::offset::offset_executive::breakthrough::outlines_cross(
+            k,
+            b,
+            &stretch.ring,
+            &changed,
+        )? && !crate::offset::offset_executive::breakthrough::faces_break_through(k, b, &reaching)?
             && crate::offset::offset_executive::breakthrough::skins_in_place(k, b)?,
     )
 }

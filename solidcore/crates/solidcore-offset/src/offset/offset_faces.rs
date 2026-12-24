@@ -914,6 +914,10 @@ pub struct OffsetFacesExecutive {
     /// (not in the fork, tangency-labs/solidcraft#37278) What becomes of the rounds only the trim
     /// tells of.
     trimmed: TrimmedRounds,
+    /// (not in the fork, tangency-labs/solidcraft#34093) Whether a move that another part of the
+    /// body would cut a round in is refused ([`cut_in_sharp`]): Transform Face, which made no
+    /// such move before its rounds followed. Offset Face makes it as it always has.
+    rounds_whole: bool,
 }
 
 /// Not in the fork (tangency-labs/solidcraft#37278): what a move does with the rounds only the trim
@@ -5539,10 +5543,14 @@ impl OffsetFacesExecutive {
         };
         // the body is as it came in: the other construction, held to what the stretch is
         let (refusal, reason) = (self.refusal, self.reason.clone());
-        match self
-            .transform_with_rounds_off(k, b, face, surface, refused)
-            .and_then(|()| crate::topology::brep::p2::is_manifold_solid(b))
-        {
+        let moved = b.with_rollback(
+            |b| {
+                self.transform_with_rounds_off(k, b, face, surface, refused)?;
+                crate::topology::brep::p2::is_manifold_solid(b)
+            },
+            |r| matches!(r, Ok(true)),
+        );
+        match moved {
             Ok(true) => Ok(()),
             Err(e) if stopped(&e) => Err(e),
             Ok(false) | Err(_) => {
@@ -5581,7 +5589,10 @@ impl OffsetFacesExecutive {
         self.followed = 0;
         match refused {
             _ if follows => {
-                self.move_onto(k, b, &[face], vec![surface])?;
+                self.rounds_whole = true;
+                let moved = self.move_onto(k, b, &[face], vec![surface]);
+                self.rounds_whole = false;
+                moved?;
                 // (solidcraft#34093) the rounds come off and go back on, and the faces beside
                 // them grow to meet the moved face: a pocket floor moved or turned out through
                 // the bottom grows its walls through the bottom face, which no check above
@@ -5684,7 +5695,7 @@ impl OffsetFacesExecutive {
             let passed = passed_features(k, b, faces, &surfaces, &excluded, tol)?;
             if let Some(feature) = passed.first() {
                 let tried = b.with_rollback(
-                    |b| self.move_onto_past(k, b, faces, &surfaces, feature),
+                    |b| self.move_onto_past(k, b, faces, &surfaces, feature, &excluded),
                     Result::is_ok,
                 );
                 match tried {
@@ -5865,7 +5876,17 @@ impl OffsetFacesExecutive {
         faces: &[FaceId],
         surfaces: &[Surface],
         feature: &[FaceId],
+        rounds: &[FaceId],
     ) -> Result<()> {
+        // the surfaces of the rounds that follow, which must all be found again
+        let mut rolled = Vec::new();
+        if self.rounds_whole {
+            for &f in rounds {
+                if let Some(s) = crate::topology::face::p2::surface(b, f)? {
+                    rolled.push(s.clone_for_evaluation()?);
+                }
+            }
+        }
         for (i, &f) in faces.iter().enumerate() {
             FollowedBlendMark::add(b, Some(EntityRef::Face(f)), MARK_MOVED)?;
             FollowedBlendMark::add(b, Some(EntityRef::Face(f)), onto_code(i))?;
@@ -5948,6 +5969,28 @@ impl OffsetFacesExecutive {
         }
         FollowedBlendMark::remove_from_topology(b)?;
         b.refresh_cached_topology();
+        if !rolled.is_empty() {
+            // (solidcraft#33987) a round the feature cut that is not found again as one would be
+            // left behind, or lost whole with the material the move takes away
+            let tol = b.tolerance();
+            let again = self.collect(k, b, &moved, tol)?;
+            for s in &rolled {
+                let mut found = false;
+                for f in again.iter().filter_map(|x| x.blend) {
+                    if on_target(k, b, f, std::slice::from_ref(s), tol)? {
+                        found = true;
+                        break;
+                    }
+                }
+                if !found {
+                    return Err(self.refuse(
+                        OffsetFacesRefusal::Unsupported,
+                        "a blend that follows the moved face is lost with a feature the move passes",
+                        None,
+                    ));
+                }
+            }
+        }
         self.move_onto(k, b, &moved, onto)
     }
 
@@ -6634,9 +6677,16 @@ impl OffsetFacesExecutive {
         // continues them to meet at the sharp edges, and as it leaves them (a move grows
         // those, keeping their parameters)
         let mut rounds = curved_rounds(k, b)?;
+        let with = crate::topology::brep::p1::faces(b, None)?.len();
         // 3. Each taken off, its faces met at the sharp edge.
         self.take_off(k, b, &mut blends)?;
         rounds.extend(curved_rounds(k, b)?);
+        let taken = with.saturating_sub(crate::topology::brep::p1::faces(b, None)?.len());
+        let ends = if self.rounds_whole {
+            Some(sharp_ends(b, blends.len())?)
+        } else {
+            None
+        };
         // 4. The faces moved.
         match how {
             Move::By { distance, tol } => self.move_faces(k, b, distance, tol)?,
@@ -6647,12 +6697,82 @@ impl OffsetFacesExecutive {
         if blends.is_empty() {
             return FollowedBlendMark::remove_from_topology(b);
         }
+        if let Some(ends) = ends {
+            if cut_in_sharp(&ends, &sharp_ends(b, blends.len())?) {
+                return Err(self.refuse(
+                    OffsetFacesRefusal::NoRoom,
+                    "another part of the body would cut a blend that follows the moved face",
+                    None,
+                ));
+            }
+        }
         // 5. The sharp edges blended again, all in one call.
         self.reblend(k, b, &blends)?;
+        // more new faces than came off are walls where a blend now stops short: a notch whose
+        // floor the move brought within the blend's height is left with a square strip under it
+        // (a wall the blends only split keeps its mark on both pieces)
+        let new = crate::topology::brep::p1::faces(b, None)?
+            .into_iter()
+            .filter(|&f| !FollowedBlendMark::has(b, Some(EntityRef::Face(f)), MARK_BEFORE))
+            .count();
+        if self.rounds_whole && new > taken {
+            return Err(self.refuse(
+                OffsetFacesRefusal::NotPutBack,
+                "a blend that follows the moved face would stop short at a cut it now reaches below",
+                None,
+            ));
+        }
         // 6. The new blend faces stand for the blends they replace.
         Self::restore(b, &blends)?;
         FollowedBlendMark::remove_from_topology(b)
     }
+}
+
+/// Not in the fork (tangency-labs/solidcraft#34093): for each of the `count` followed blends, the
+/// marks of the faces round each end of the sharp edges it became ([`MARK_SHARP`]).
+///
+/// # Errors
+///
+/// Those of the topology queries.
+fn sharp_ends(b: &Brep, count: usize) -> Result<Vec<Vec<BTreeSet<i64>>>> {
+    let mut ends = vec![Vec::new(); count];
+    for e in crate::topology::brep::p1::edges(b, None)? {
+        let Some((_, mark)) = FollowedBlendMark::on(b, EntityRef::Edge(e)) else {
+            continue;
+        };
+        for (ii, at) in ends.iter_mut().enumerate() {
+            if !mark
+                .codes
+                .contains(&(code_term(ii) * MARK_STRIDE + MARK_SHARP))
+            {
+                continue;
+            }
+            let (s, t) = edge::start_end_vertices(b, e)?;
+            for v in [s, t].into_iter().flatten() {
+                let mut round = BTreeSet::new();
+                for beside in vertex::edges(b, v, None)? {
+                    for f in edge::faces(b, beside, None)? {
+                        if let Some((_, m)) = FollowedBlendMark::on(b, EntityRef::Face(f)) {
+                            round.extend(m.codes.iter().copied());
+                        }
+                    }
+                }
+                at.push(round);
+            }
+        }
+    }
+    Ok(ends)
+}
+
+/// Not in the fork (tangency-labs/solidcraft#34093): whether a sharp edge has an end `after` the
+/// move that it had not `before` it ([`sharp_ends`]): another part of the body cuts it. That part
+/// has grown into the sharp corner, which the blend, put back on the rest of the edge only,
+/// leaves filled there.
+fn cut_in_sharp(before: &[Vec<BTreeSet<i64>>], after: &[Vec<BTreeSet<i64>>]) -> bool {
+    before
+        .iter()
+        .zip(after)
+        .any(|(was, is)| is.iter().any(|end| !was.contains(end)))
 }
 
 /// Not in the fork: the surfaces of `b`'s faces on a cylinder (a cone of semi-angle 0

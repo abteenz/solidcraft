@@ -37,7 +37,7 @@ use crate::topology::edge;
 use crate::topology::edgeuse::p1 as eu;
 use crate::topology::face::p2 as face_p2;
 use crate::topology::topology_traverser::face_edges;
-use crate::topology::{Brep, FaceId, RegionId, ShellId};
+use crate::topology::{Brep, EdgeId, FaceId, RegionId, ShellId};
 
 use super::p1::OffsetExecutive;
 use super::p2::OffsetNotifications;
@@ -357,6 +357,65 @@ fn edge_curves(
         }
     }
     Ok(out)
+}
+
+/// Whether, on one of the faces `faces`, an edge of `changed` meets another edge of the face that
+/// it shares no vertex with. A boundary moved in place over something else on its own face (the
+/// root of a stub on a wall whose rim round comes down across it) crosses the outline of that
+/// face, not another face, so [`faces_break_through`] does not see it; nor does the validity
+/// check where both are parts of one loop. A pair that cannot be computed counts as meeting.
+///
+/// # Errors
+/// Propagates cancellation, unported dependencies, and topology read errors.
+pub(in crate::offset) fn outlines_cross(
+    kernel: &Kernel,
+    b: &Brep,
+    faces: &[FaceId],
+    changed: &[EdgeId],
+) -> Result<bool> {
+    let tol = b.tolerance();
+    for &f in faces {
+        kernel.check_cancelled(OP_DETECT)?;
+        let mut on = Vec::new();
+        for e in face_edges(b, f)? {
+            let Some(c) = edge::curve(b, e)? else {
+                continue;
+            };
+            let bx = ignored(edge_bounding_box(kernel, b, e, false))?;
+            let (s, t) = edge::start_end_vertices(b, e)?;
+            on.push((e, c.clone(), edge::interval(b, e)?, bx, [s, t]));
+        }
+        for (i, (e, c, ivl, bx, ends)) in on.iter().enumerate() {
+            if !changed.contains(e) {
+                continue;
+            }
+            for (j, (g, d, other, by, others)) in on.iter().enumerate() {
+                if i == j
+                    || (j < i && changed.contains(g))
+                    || ends.iter().flatten().any(|v| others.contains(&Some(*v)))
+                    || matches!((bx, by), (Some(x), Some(y)) if !boxes_overlap(x, y, tol))
+                {
+                    continue;
+                }
+                let met = ignored(c.global_curve_intersect::<NoObject>(
+                    kernel,
+                    ivl,
+                    d,
+                    other,
+                    tol,
+                    &CurveIntersectOptions {
+                        skip_global_coincidence_check: false,
+                        handles: [None, None],
+                        analytic_handles: [None, None],
+                    },
+                ))?;
+                if met.is_none_or(|roots| !roots.as_slice().is_empty()) {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// The middle of each piece of `c` over `ivl` between the places it meets the curves
