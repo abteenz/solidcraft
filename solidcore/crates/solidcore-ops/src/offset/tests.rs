@@ -22976,8 +22976,8 @@ fn a_side_with_rounded_corners_moved_over_a_whole_piece_or_hollow_leaves_one_blo
             "short of the hollow",
             30.0,
             crate::BooleanOp::Subtract,
-            -2.0,
-            block(38.0) - 64.0,
+            -1.0,
+            block(39.0) - 64.0,
         ),
         (
             "back over the hollow",
@@ -22997,6 +22997,309 @@ fn a_side_with_rounded_corners_moved_over_a_whole_piece_or_hollow_leaves_one_blo
         assert!(
             rel(volume(&b), want) < 1e-9,
             "{what}: {} not {want}",
+            volume(&b)
+        );
+    }
+}
+
+/// Transform Face moves the same side into the piece, or back into the hollow, half way: the
+/// face alone cannot, the stretch steps aside, and the rounds come off and go back on, as for
+/// Offset Face. Half the piece stands out of the longer block, 2 x 4 x 4, or half the hollow is
+/// left as a pocket.
+#[test]
+fn a_translated_side_with_rounded_corners_stops_half_way_through_a_piece_or_hollow() {
+    all_fixes();
+    let block = |l: f64| 20.0 * (30.0 * l - (4.0 - PI) * 16.0);
+    for (at, op, d, want) in [
+        (46.0, crate::BooleanOp::Union, 8.0, block(48.0) + 32.0),
+        (30.0, crate::BooleanOp::Subtract, -8.0, block(32.0) - 32.0),
+    ] {
+        let centres = [[4.0, 4.0], [36.0, 4.0], [36.0, 26.0], [4.0, 26.0]];
+        let (b, middles) = hull_prism(&centres, &[4.0; 4], 20.0);
+        let cube = make_box([at, 13.0, 8.0], [4.0; 3]).unwrap();
+        let b = crate::boolean::boolean(b, cube, op).unwrap().unwrap();
+        let o = order(&b);
+        let side = through(&b, &o, middles[1]);
+        let up = [0.0, 0.0, 1.0];
+        transform_face(&b, &o, side, [d, 0.0, 0.0], [0.0; 3], up, 0.0)
+            .unwrap_or_else(|e| panic!("{d}: {e:?}"));
+        b.check_solid().unwrap();
+        assert!(
+            rel(volume(&b), want) < 1e-9,
+            "{d}: {} not {want}",
+            volume(&b)
+        );
+    }
+}
+
+/// The side of a block with rounded corners moved 8 into a bar 4 thick that runs past the
+/// corners: a separate piece, an arm of the block itself, or a bar over the rounds' top ends. With
+/// its rounds off the block meets the bar at its sharp corners, and the rounds go back above and
+/// below the bar only, which leaves `2 4 int_0^2 (4 - sqrt(16 - u^2)) du = 2.777` too much
+/// beside a bar on the rounds' middle: refused, the body as it was.
+#[test]
+fn a_translated_side_whose_rounds_another_part_would_cut_is_refused() {
+    all_fixes();
+    let bar = |z: f64| ([46.0, -10.0, z], [4.0, 50.0, 4.0]);
+    let arm = [
+        ([10.0, 29.0, 8.0], [4.0, 11.0, 4.0]),
+        ([10.0, 36.0, 8.0], [40.0, 4.0, 4.0]),
+        bar(8.0),
+    ];
+    for (what, parts) in [
+        ("a piece", &[bar(8.0)][..]),
+        ("an arm", &arm),
+        ("the top ends", &[bar(18.0)]),
+    ] {
+        let centres = [[4.0, 4.0], [36.0, 4.0], [36.0, 26.0], [4.0, 26.0]];
+        let (mut b, _) = hull_prism(&centres, &[4.0; 4], 20.0);
+        for (at, size) in parts {
+            let part = make_box(*at, *size).unwrap();
+            b = crate::boolean::boolean(b, part, crate::BooleanOp::Union)
+                .unwrap()
+                .unwrap();
+        }
+        let v0 = volume(&b);
+        let o = order(&b);
+        let side = through(&b, &o, [40.0, 7.0, 5.0]);
+        let up = [0.0, 0.0, 1.0];
+        let moved = transform_face(&b, &o, side, [8.0, 0.0, 0.0], [0.0; 3], up, 0.0);
+        assert!(moved.is_err(), "{what}: {} from {v0}", volume(&b));
+        assert!(
+            rel(volume(&b), v0) < 1e-12,
+            "{what}: {} not {v0}",
+            volume(&b)
+        );
+    }
+}
+
+/// The 42 x 44 x 56 block of solidcraft#33985, its vertical edges rounded 12 and its top rim 3.
+fn rimmed_block() -> Body {
+    let centres = [[12.0, 12.0], [30.0, 12.0], [30.0, 32.0], [12.0, 32.0]];
+    let (b, middles) = hull_prism(&centres, &[12.0; 4], 56.0);
+    let k = 12.0 * (1.0 - 0.5_f64.sqrt());
+    let mut rim: Vec<usize> = middles
+        .iter()
+        .map(|m| edge_at(&b, [m[0], m[1], 56.0]))
+        .collect();
+    for (x, y) in [(k, k), (42.0 - k, k), (42.0 - k, 44.0 - k), (k, 44.0 - k)] {
+        rim.push(edge_at(&b, [x, y, 56.0]));
+    }
+    blend(&b, Blend::Round, &rim, &[3.0; 8], &[], Corners::Filled).unwrap();
+    b
+}
+
+/// The top of a block rounded 4 at its corners and 2 round its top and bottom, over a stub on
+/// its back wall that reaches down into the bottom round, so that the wall has one outline round
+/// both. Lowered until the round's lower edge is 1.5 above the stub's top, or lies on it, the top
+/// moves with its rounds: the volume falls by the block's section times the move. Lowered
+/// further, that edge would run across the stub and the wall's outline cross itself: refused.
+#[test]
+fn a_top_with_a_rounded_rim_is_not_lowered_across_a_stub_on_the_wall() {
+    all_fixes();
+    let section = 40.0 * 30.0 - (4.0 - PI) * 16.0;
+    for (d, builds) in [(-12.5, true), (-14.0, true), (-14.5, false), (-15.0, false)] {
+        for transform in [false, true] {
+            let centres = [[4.0, 4.0], [36.0, 4.0], [36.0, 26.0], [4.0, 26.0]];
+            let (b, middles) = hull_prism(&centres, &[4.0; 4], 20.0);
+            let k = 4.0 * (1.0 - 0.5_f64.sqrt());
+            let turns = [(k, k), (40.0 - k, k), (40.0 - k, 30.0 - k), (k, 30.0 - k)];
+            let rim: Vec<usize> = [0.0, 20.0]
+                .iter()
+                .flat_map(|&z| {
+                    let sides = middles.iter().map(move |m| [m[0], m[1], z]);
+                    sides.chain(turns.iter().map(move |&(x, y)| [x, y, z]))
+                })
+                .map(|at| edge_at(&b, at))
+                .collect();
+            blend(&b, Blend::Round, &rim, &[2.0; 16], &[], Corners::Filled).unwrap();
+            let stub = make_box([10.0, 29.0, 1.0], [4.0, 11.0, 3.0]).unwrap();
+            let b = crate::boolean::boolean(b, stub, crate::BooleanOp::Union)
+                .unwrap()
+                .unwrap();
+            let v0 = volume(&b);
+            let o = order(&b);
+            let top = through(&b, &o, [20.0, 15.0, 20.0]);
+            let moved = if transform {
+                let up = [0.0, 0.0, 1.0];
+                transform_face(&b, &o, top, [0.0, 0.0, d], [0.0; 3], up, 0.0).map(|_| ())
+            } else {
+                offset_faces(&b, &o, &[top], d).map(|_| ())
+            };
+            let what = format!("{d}, transform {transform}: {moved:?}, {}", volume(&b));
+            assert_eq!(moved.is_ok(), builds, "{what}");
+            let want = if builds { v0 + d * section } else { v0 };
+            assert!(rel(volume(&b), want) < 1e-9, "{what} not {want}");
+        }
+    }
+}
+
+/// The top of a 60 x 44 x 30 block, its front edge rounded 3 and that round cut by a notch, moved
+/// down past the notch (bherbruck's example on solidcraft#33987): the block at its new height with
+/// the round whole along its front, never the plain box.
+#[test]
+fn a_top_moved_past_a_notch_through_its_round_keeps_the_round() {
+    all_fixes();
+    let b = make_box([0.0; 3], [60.0, 44.0, 30.0]).unwrap();
+    let front = [edge_at(&b, [30.0, 0.0, 30.0])];
+    blend(&b, Blend::Round, &front, &[3.0], &[], Corners::Filled).unwrap();
+    let at = [16.593180009974084, -1.0, 25.2623179318784];
+    let notch = make_box(at, [6.0, 5.0, 9.737682068121599]).unwrap();
+    let b = crate::boolean::boolean(b, notch, crate::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let o = order(&b);
+    let top = through(&b, &o, [6.0, 22.0, 30.0]);
+    let up = [0.0, 0.0, 1.0];
+    transform_face(&b, &o, top, [0.0, 0.0, -8.738], [0.0; 3], up, 0.0).unwrap();
+    b.check_solid().unwrap();
+    let want = 60.0 * (44.0 * (30.0 - 8.738) - (1.0 - PI / 4.0) * 9.0);
+    assert!(rel(volume(&b), want) < 1e-9, "{} not {want}", volume(&b));
+    assert_eq!(b.counts().unwrap()[0], 7);
+}
+
+/// The top of a block with every top edge rounded 3, a notch 5 deep through the front one, moved
+/// down 4: the notch's floor, 1 below the new top, now lies within the height of the round, which
+/// would go back on either side of the notch and leave the strip under its floor square: refused,
+/// the body as it was. Moved down 1 the floor is 4 below the top, clear of the round.
+#[test]
+fn a_top_moved_until_its_round_reaches_a_notch_s_floor_is_refused() {
+    all_fixes();
+    for (d, builds) in [(-1.0, true), (-4.0, false)] {
+        let b = make_box([0.0; 3], [60.0, 44.0, 30.0]).unwrap();
+        let rim = [[30.0, 0.0], [60.0, 22.0], [30.0, 44.0], [0.0, 22.0]]
+            .map(|[x, y]| edge_at(&b, [x, y, 30.0]));
+        blend(&b, Blend::Round, &rim, &[3.0; 4], &[], Corners::Filled).unwrap();
+        let notch = make_box([27.0, -1.0, 25.0], [6.0, 7.0, 10.0]).unwrap();
+        let b = crate::boolean::boolean(b, notch, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let v0 = volume(&b);
+        let o = order(&b);
+        let top = through(&b, &o, [10.0, 22.0, 30.0]);
+        let up = [0.0, 0.0, 1.0];
+        let moved = transform_face(&b, &o, top, [0.0, 0.0, d], [0.0; 3], up, 0.0);
+        let what = format!("{d}: {moved:?}, {}", volume(&b));
+        assert_eq!(moved.is_ok(), builds, "{what}");
+        // the notch is 6 x 6 over its floor
+        let want = if builds {
+            v0 + d * (60.0 * 44.0 - 36.0)
+        } else {
+            v0
+        };
+        assert!(rel(volume(&b), want) < 1e-9, "{what} not {want}");
+    }
+}
+
+/// The side of the block under its rounded rim moves where a closed hollow lies behind it, 6
+/// from every wall: the hollow reaches into the box round the side's rounds of 12, but the side
+/// does not pass it (moved in 4, its rounds still cover the hollow's corners, 11.7 from their
+/// axes). The section across the move is 44 x 56 less two corners rounded 3, so the
+/// volume changes by `d (44 56 - 2 (1 - pi/4) 9)`, and the hollow stays.
+#[test]
+fn a_side_under_a_rounded_rim_moves_beside_a_hollow_it_does_not_reach() {
+    all_fixes();
+    let section = 44.0 * 56.0 - 2.0 * (1.0 - PI / 4.0) * 9.0;
+    for d in [5.0, 1.0, -1.0, -4.0] {
+        for transform in [false, true] {
+            let hollow = make_box([6.0; 3], [30.0, 32.0, 44.0]).unwrap();
+            let b = crate::boolean::boolean(rimmed_block(), hollow, crate::BooleanOp::Subtract)
+                .unwrap()
+                .unwrap();
+            let v0 = volume(&b);
+            let o = order(&b);
+            let side = through(&b, &o, [42.0, 22.0, 28.0]);
+            if transform {
+                let up = [0.0, 0.0, 1.0];
+                transform_face(&b, &o, side, [d, 0.0, 0.0], [0.0; 3], up, 0.0)
+                    .unwrap_or_else(|e| panic!("transform {d}: {e:?}"));
+            } else {
+                offset_faces(&b, &o, &[side], d).unwrap_or_else(|e| panic!("{d}: {e:?}"));
+            }
+            b.check_solid().unwrap();
+            let want = v0 + d * section;
+            assert!(
+                rel(volume(&b), want) < 1e-9,
+                "moved {d}, transform {transform}: {} not {want}",
+                volume(&b)
+            );
+        }
+    }
+}
+
+/// The same side moved over a separate piece whole, which the stretch cannot take in, and whose
+/// rounds cannot come off: refused, the body as it was, and no piece left as a hollow in the
+/// block.
+#[test]
+fn a_side_under_a_rounded_rim_moved_over_a_whole_piece_is_refused() {
+    all_fixes();
+    for transform in [false, true] {
+        let piece = make_box([48.0, 20.0, 20.0], [4.0; 3]).unwrap();
+        let b = crate::boolean::boolean(rimmed_block(), piece, crate::BooleanOp::Union)
+            .unwrap()
+            .unwrap();
+        let v0 = volume(&b);
+        let o = order(&b);
+        let side = through(&b, &o, [42.0, 22.0, 28.0]);
+        let refused = if transform {
+            let up = [0.0, 0.0, 1.0];
+            transform_face(&b, &o, side, [20.0, 0.0, 0.0], [0.0; 3], up, 0.0).is_err()
+        } else {
+            offset_faces(&b, &o, &[side], 20.0).is_err()
+        };
+        assert!(refused, "transform {transform}: {}", volume(&b));
+        assert!(rel(volume(&b), v0) < 1e-12, "transform {transform}");
+    }
+}
+
+/// A link of ends 10 and 3, a plate with a cylinder joined at each end, whose side, on y = 0, a
+/// notch 10 wide and 3 deep has parted from the large end: the part beside the small end moves
+/// in, and that end stays (solidcraft#37278). The move takes the strip from the notch to the
+/// small end's tangent point and half that round's segment.
+#[test]
+fn the_small_end_of_a_cut_link_stays_when_its_side_moves() {
+    use crate::sweep::{extrude, Curve, DraftCorner};
+    all_fixes();
+    let (a, c, l, high) = (10.0, 3.0, 50.0, 8.0);
+    for d in [0.5, 1.5] {
+        // the other side's outward normal: this side's, (0, -1), turned over the line of centres
+        let long = l * l + (a - c) * (a - c);
+        let n = [2.0 * l * (a - c) / long, (l * l - (a - c) * (a - c)) / long];
+        let corners = [
+            [0.0, 0.0, 0.0],
+            [l, 0.0, 0.0],
+            [l + c * n[0], c + c * n[1], 0.0],
+            [a * n[0], a + a * n[1], 0.0],
+        ];
+        let outline: Vec<Curve> = (0..4)
+            .map(|i| Curve::Line {
+                start: corners[i],
+                end: corners[(i + 1) % 4],
+            })
+            .collect();
+        let up = [0.0, 0.0, 1.0];
+        let mut b = extrude(&outline, up, high, 0.0, DraftCorner::Curvature, true).unwrap();
+        for (at, r) in [([0.0, a, 0.0], a), ([l, c, 0.0], c)] {
+            let end = make_cylinder(at, r, high).unwrap();
+            b = crate::boolean::boolean(b, end, crate::BooleanOp::Union)
+                .unwrap()
+                .unwrap();
+        }
+        let notch = make_box([20.0, -1.0, -1.0], [10.0, 4.0, 10.0]).unwrap();
+        let b = crate::boolean::boolean(b, notch, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let v0 = volume(&b);
+        let o = order(&b);
+        let side = through(&b, &o, [40.0, 0.0, high / 2.0]);
+        offset_faces(&b, &o, &[side], -d).unwrap();
+        b.check_solid().unwrap();
+        let w = (c * c - (c - d) * (c - d)).sqrt();
+        let half = (c * c * det::atan2(w, c - d) - (c - d) * w) / 2.0;
+        let want = v0 - high * ((l - 30.0) * d + half);
+        assert!(
+            rel(volume(&b), want) < 1e-9,
+            "moved in {d}: {} not {want}",
             volume(&b)
         );
     }

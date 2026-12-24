@@ -37,7 +37,7 @@ use crate::topology::edge;
 use crate::topology::edgeuse::p1 as eu;
 use crate::topology::face::p2 as face_p2;
 use crate::topology::topology_traverser::face_edges;
-use crate::topology::{Brep, FaceId, RegionId, ShellId};
+use crate::topology::{Brep, EdgeId, FaceId, RegionId, ShellId};
 
 use super::p1::OffsetExecutive;
 use super::p2::OffsetNotifications;
@@ -357,6 +357,65 @@ fn edge_curves(
         }
     }
     Ok(out)
+}
+
+/// Whether, on one of the faces `faces`, an edge of `changed` meets another edge of the face that
+/// it shares no vertex with. A boundary moved in place over something else on its own face (the
+/// root of a stub on a wall whose rim round comes down across it) crosses the outline of that
+/// face, not another face, so [`faces_break_through`] does not see it; nor does the validity
+/// check where both are parts of one loop. A pair that cannot be computed counts as meeting.
+///
+/// # Errors
+/// Propagates cancellation, unported dependencies, and topology read errors.
+pub(in crate::offset) fn outlines_cross(
+    kernel: &Kernel,
+    b: &Brep,
+    faces: &[FaceId],
+    changed: &[EdgeId],
+) -> Result<bool> {
+    let tol = b.tolerance();
+    for &f in faces {
+        kernel.check_cancelled(OP_DETECT)?;
+        let mut on = Vec::new();
+        for e in face_edges(b, f)? {
+            let Some(c) = edge::curve(b, e)? else {
+                continue;
+            };
+            let bx = ignored(edge_bounding_box(kernel, b, e, false))?;
+            let (s, t) = edge::start_end_vertices(b, e)?;
+            on.push((e, c.clone(), edge::interval(b, e)?, bx, [s, t]));
+        }
+        for (i, (e, c, ivl, bx, ends)) in on.iter().enumerate() {
+            if !changed.contains(e) {
+                continue;
+            }
+            for (j, (g, d, other, by, others)) in on.iter().enumerate() {
+                if i == j
+                    || (j < i && changed.contains(g))
+                    || ends.iter().flatten().any(|v| others.contains(&Some(*v)))
+                    || matches!((bx, by), (Some(x), Some(y)) if !boxes_overlap(x, y, tol))
+                {
+                    continue;
+                }
+                let met = ignored(c.global_curve_intersect::<NoObject>(
+                    kernel,
+                    ivl,
+                    d,
+                    other,
+                    tol,
+                    &CurveIntersectOptions {
+                        skip_global_coincidence_check: false,
+                        handles: [None, None],
+                        analytic_handles: [None, None],
+                    },
+                ))?;
+                if met.is_none_or(|roots| !roots.as_slice().is_empty()) {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// The middle of each piece of `c` over `ivl` between the places it meets the curves
@@ -1185,10 +1244,52 @@ pub(super) fn material_past_swallowed_skins(
             return Ok(None);
         }
     }
-    if skins_meet(kernel, result, sides)? {
+    if skins_meet(kernel, result, |f| sides.get(&f).map(|s| s.skin))? {
         return Ok(None);
     }
     Ok(Some(material(winding)))
+}
+
+/// Whether every closed skin of `b` still lies in the region it is recorded in, clear of the
+/// others, after faces of `b` were moved in place. A face moved past a separate piece or a
+/// hollow whole crosses none of its faces ([`faces_break_through`] finds nothing), and the piece
+/// would be left as a hollow in the block (#37378): [`p6::misplaced_skins`] names it. `false`
+/// where it cannot be told.
+///
+/// # Errors
+/// Those of the region query and of [`skins_meet`], cancellation and unported dependencies.
+pub(in crate::offset) fn skins_in_place(kernel: &mut Kernel, b: &mut Brep) -> Result<bool> {
+    if bp1::regions(b, None)?.len() <= 2 {
+        return Ok(true);
+    }
+    let Some(depth) = region_depths(b)? else {
+        return Ok(false);
+    };
+    // each face's skin, by the shell on the side nearer the infinite region
+    let mut skins: BTreeMap<FaceId, ShellId> = BTreeMap::new();
+    for f in bp1::faces(b, None)? {
+        let mut outer: Option<(usize, ShellId)> = None;
+        for fu in <[_; 2]>::from(face_p2::faceuses(b, f)?)
+            .into_iter()
+            .flatten()
+        {
+            let Some(shell) = b.faceuse(fu)?.shell else {
+                return Ok(false);
+            };
+            let Some(&deep) = b.shell(shell)?.region.and_then(|r| depth.get(&r)) else {
+                return Ok(false);
+            };
+            if outer.is_none_or(|(least, _)| deep < least) {
+                outer = Some((deep, shell));
+            }
+        }
+        let Some((_, shell)) = outer else {
+            return Ok(false);
+        };
+        skins.insert(f, shell);
+    }
+    let moves = ignored(p6::misplaced_skins(kernel, b, &depth))?.flatten();
+    Ok(moves.is_some_and(|m| m.is_empty()) && !skins_meet(kernel, b, |f| skins.get(&f).copied())?)
 }
 
 /// Puts each skin of `result` left outside the region it lies in into it
@@ -1213,7 +1314,7 @@ fn nest_loose_skins(
     if moves.is_empty() {
         return Ok(true);
     }
-    if skins_meet(kernel, result, sides)? {
+    if skins_meet(kernel, result, |f| sides.get(&f).map(|s| s.skin))? {
         return Ok(false);
     }
     p6::place_skins(kernel, result, &moves)?;
@@ -1238,7 +1339,7 @@ fn material(winding: BTreeMap<RegionId, i32>) -> Vec<RegionId> {
 fn skins_meet(
     kernel: &Kernel,
     built: &mut Brep,
-    sides: &BTreeMap<FaceId, VoidSide>,
+    skin_of: impl Fn(FaceId) -> Option<ShellId>,
 ) -> Result<bool> {
     let at: Vec<f64> = (0..32u8).map(|i| (f64::from(i) + 0.47) / 32.0).collect();
     let tol = built.tolerance();
@@ -1247,7 +1348,7 @@ fn skins_meet(
     let mut faces: Vec<(ShellId, FaceId, Surface, Extent3d)> = Vec::new();
     for f in bp1::faces(built, None)? {
         kernel.check_cancelled(OP_WINDING)?;
-        let Some(skin) = sides.get(&f).map(|s| s.skin) else {
+        let Some(skin) = skin_of(f) else {
             return Ok(true);
         };
         let surface = built.face(f)?.surface.clone();

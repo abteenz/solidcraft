@@ -26,13 +26,12 @@
 //! check.
 //!
 //! The construction is chosen from the geometry before any is built ([`plan`] first, as
-//! `solidcore/AGENTS.md` §4b asks): Offset Face and Transform Face build the stretch wherever
-//! [`plan`] applies, the stretch in pieces ([`pieces`]) where a ring face changes under `t`
-//! and its plan applies, and their other construction (rounds off and back on) only where
-//! neither does. Where both would build they give the same body: the face and its rounds
-//! only translate.
-
-use std::collections::BTreeSet;
+//! `solidcore/AGENTS.md` §4b asks). Offset Face builds the stretch wherever [`plan`] applies,
+//! and the stretch in pieces ([`pieces`]) where a ring face changes under `t` and its plan
+//! applies. Transform Face first moves the face alone, as it always has, and builds either where
+//! that is refused. Both go on to their other construction (rounds off and back on) where
+//! neither plan applies or the stretch leaves no valid body, as where it passes a separate piece
+//! whole. Where both would build they give the same body: the face and its rounds only translate.
 
 use super::{face_across, face_edges, retrim_faces_across, tolerances};
 use crate::blend::identify_fillet::{identify_fillet, IdentifyFilletOptions};
@@ -41,7 +40,6 @@ use crate::curve::line::Line;
 use crate::error::{EntityRef, Result};
 use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::extent1d::Extent1d;
-use crate::geom::extent3d::Extent3d;
 use crate::kernel::Kernel;
 use crate::math::{Point2, Vec3};
 use crate::surface::extend::Continuity;
@@ -368,64 +366,6 @@ fn along_its_axis(
     Ok(Some(grown))
 }
 
-/// The box round `faces` as they stand.
-///
-/// # Errors
-///
-/// Those of the box queries.
-fn box_of(k: &Kernel, b: &Brep, faces: &[FaceId]) -> Result<Extent3d> {
-    let mut out = Extent3d::new();
-    for &f in faces {
-        out = out.union(&crate::query::api_queries::face_bounding_box(
-            k, b, f, false,
-        )?);
-    }
-    Ok(out)
-}
-
-/// Whether a separate piece or a closed hollow of `b`, a skin no edge joins to the one `moved`
-/// is on, reaches into the box `swept` that the moved faces passed through. A skin passed over
-/// whole crosses no face, so [`faces_break_through`] does not see it, and it would be left as a
-/// hollow in the block (tangency-labs/solidcraft#37378); the ordinary edit takes such a skin out,
-/// so the stretch leaves every move that may reach one to it.
-///
-/// [`faces_break_through`]: crate::offset::offset_executive::breakthrough::faces_break_through
-///
-/// # Errors
-///
-/// Those of the topology and box queries.
-fn sweeps_another_skin(
-    k: &Kernel,
-    b: &Brep,
-    moved: &[FaceId],
-    swept: &Extent3d,
-    tol: f64,
-) -> Result<bool> {
-    let mut skin: BTreeSet<FaceId> = moved.iter().copied().collect();
-    let mut stack = moved.to_vec();
-    while let Some(f) = stack.pop() {
-        for e in face_edges(b, f)? {
-            for g in edge::faces(b, e, None)? {
-                if skin.insert(g) {
-                    stack.push(g);
-                }
-            }
-        }
-    }
-    for f in crate::topology::brep::p1::faces(b, None)? {
-        if skin.contains(&f) {
-            continue;
-        }
-        let other = crate::query::api_queries::face_bounding_box(k, b, f, false)?;
-        if (0..3).all(|i| {
-            other.min_at(i) <= swept.max_at(i) + tol && swept.min_at(i) <= other.max_at(i) + tol
-        }) {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
 /// `stretch` applied to `b`: the ring faces that grow extended along `t`, the cap moved, the
 /// runners grown or cut back, the trims of the cap and the ring made again, and the result
 /// checked a valid closed solid. Returns whether it was; on `false` or an error the B-rep is
@@ -435,7 +375,6 @@ fn sweeps_another_skin(
 ///
 /// Those of the geometry transforms, the extensions, the trims and the validity check.
 pub(super) fn apply(k: &mut Kernel, b: &mut Brep, stretch: &Stretch) -> Result<bool> {
-    let from = box_of(k, b, &stretch.cap)?;
     for &f in &stretch.growing {
         if !grow_along(k, b, f, stretch)? {
             return Ok(false);
@@ -481,11 +420,21 @@ pub(super) fn apply(k: &mut Kernel, b: &mut Brep, stretch: &Stretch) -> Result<b
         .chain(&stretch.growing)
         .copied()
         .collect();
-    let swept = from.union(&box_of(k, b, &stretch.cap)?);
-    if sweeps_another_skin(k, b, &stretch.cap, &swept, b.tolerance())? {
-        return Ok(false);
-    }
-    Ok(!crate::offset::offset_executive::breakthrough::faces_break_through(k, b, &reaching)?)
+    let changed: Vec<EdgeId> = stretch
+        .moved_edges
+        .iter()
+        .chain(&stretch.runners)
+        .copied()
+        .collect();
+    Ok(
+        !crate::offset::offset_executive::breakthrough::outlines_cross(
+            k,
+            b,
+            &stretch.ring,
+            &changed,
+        )? && !crate::offset::offset_executive::breakthrough::faces_break_through(k, b, &reaching)?
+            && crate::offset::offset_executive::breakthrough::skins_in_place(k, b)?,
+    )
 }
 
 /// The trims of the faces `faces` made again from their edges, and the body checked a

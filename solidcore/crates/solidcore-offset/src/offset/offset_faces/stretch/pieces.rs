@@ -233,8 +233,8 @@ fn least_solution(rows: &[Row], n: usize) -> Result<Option<Vec<f64>>> {
 }
 
 /// [`plan`], where any failure of it but a cancel or an unported call is `None`: the
-/// stretch in pieces is only tried for a move that refuses otherwise, and its planning
-/// must never turn a move that builds into a refusal.
+/// stretch in pieces is tried first by Offset Face, and its planning must never turn a
+/// move that builds into a refusal.
 ///
 /// # Errors
 ///
@@ -513,7 +513,6 @@ fn plan(k: &Kernel, b: &mut Brep, face: FaceId, t: Vec3, tol: f64) -> Result<Opt
 /// Those of the geometry transforms, the extensions, the trims and the validity check.
 pub(crate) fn apply(k: &mut Kernel, b: &mut Brep, pieces: &Pieces) -> Result<bool> {
     let moved: Vec<FaceId> = pieces.faces.iter().map(|&(f, _)| f).collect();
-    let from = super::box_of(k, b, &moved)?;
     for &(f, r) in &pieces.grow {
         if !grow_toward(k, b, f, r)? {
             return Ok(false);
@@ -561,9 +560,19 @@ pub(crate) fn apply(k: &mut Kernel, b: &mut Brep, pieces: &Pieces) -> Result<boo
             reaching.push(f);
         }
     }
-    let swept = from.union(&super::box_of(k, b, &moved)?);
-    if super::sweeps_another_skin(k, b, &moved, &swept, b.tolerance())? {
-        return Ok(false);
-    }
-    Ok(!crate::offset::offset_executive::breakthrough::faces_break_through(k, b, &reaching)?)
+    let changed: Vec<EdgeId> = pieces
+        .curves
+        .iter()
+        .map(|&(e, _)| e)
+        .chain(pieces.lines.iter().copied())
+        .collect();
+    Ok(
+        !crate::offset::offset_executive::breakthrough::outlines_cross(
+            k,
+            b,
+            &pieces.retrim,
+            &changed,
+        )? && !crate::offset::offset_executive::breakthrough::faces_break_through(k, b, &reaching)?
+            && crate::offset::offset_executive::breakthrough::skins_in_place(k, b)?,
+    )
 }
