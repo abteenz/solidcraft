@@ -354,7 +354,8 @@ fn a_lug_saved_with_its_tip_left_behind_keeps_its_shape() {
 
 /// A lug's round tip made by joining a cylinder can't always be taken off to follow a side: with
 /// sides nearly parallel they meet far away. The side moved in cuts the tip then, as up to 0.70.0,
-/// and isn't refused. Moved out it would leave a step there: refused. With sides at 5 degrees the
+/// and isn't refused. Moved out, the side and the tip on it slide along the other side as one piece
+/// (#34093), as a tip made by a fillet follows: the lug's closed form. With sides at 5 degrees the
 /// tip follows, 8.6 mm for a move of 1.5: past the lug's own bore, which would be gone, so the side
 /// cuts the tip there too, and a move of 0.3 keeps the bore and takes the tip along. The last lug,
 /// its numbers rounded, gives 5032.6115 mm³ in 0.69.0 and 0.70.0.
@@ -380,8 +381,11 @@ fn a_side_whose_round_tip_cannot_follow_cuts_the_tip() {
             }
             let (whole, faces) = sheet(&mut s);
             if degrees == 2.0 {
-                let out = s.execute("solid.offset_face", &json!({"faces": on, "distance": d}));
-                assert!(out.is_err() && rel(sheet(&mut s).0, whole) < 1e-9, "{degrees} {bore}: moved out");
+                run(&mut s, "solid.offset_face", json!({"faces": on, "distance": d}));
+                let ((out, now), want) = (sheet(&mut s), lug_volumes(r, l, h, -d).2 - std::f64::consts::PI * bore * bore * 8.0);
+                assert!(rel(out, want) < 1e-6 && now == faces, "{degrees} {bore}: moved out {out} with {now} faces, against {want}");
+                run(&mut s, "edit.undo", json!({}));
+                assert!(rel(sheet(&mut s).0, whole) < 1e-9, "{degrees} {bore}: undone");
             }
             run(&mut s, "solid.offset_face", json!({"faces": on, "distance": -d}));
             let ((volume, now), can_follow) = (sheet(&mut s), degrees == 5.0 && (bore == 0.0 || d < 1.0));

@@ -24194,6 +24194,7 @@ fn a_balls_hollow_stays_unless_a_face_moves_over_it() {
 /// A prism `high` with the convex outline `corners` (counter-clockwise), every corner rounded
 /// `r[i]` (a corner's round may turn more than half a circle: the outline is the hull of the
 /// circles `r[i]` about `centres[i]`), and the middle of each side `i` to `i + 1` at half height.
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
 fn hull_prism(centres: &[[f64; 2]], r: &[f64], high: f64) -> (Body, Vec<[f64; 3]>) {
     use crate::sweep::{extrude, Curve, DraftCorner};
     let n = centres.len();
@@ -24253,6 +24254,7 @@ fn hull_prism(centres: &[[f64; 2]], r: &[f64], high: f64) -> (Body, Vec<[f64; 3]
 /// by `d`: each end of the side runs in by `d / tan e`, so the section gains
 /// `l d - d² / tan e`, and the rounds' corners take off the same as before.
 #[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
 fn a_side_of_a_rounded_polygon_moves_alone_between_its_neighbours() {
     all_fixes();
     let (l, r, high) = (30.0, 3.0, 8.0);
@@ -24288,6 +24290,7 @@ fn a_side_of_a_rounded_polygon_moves_alone_between_its_neighbours() {
 /// 270 degrees and rounds no corner between the sides, and the small one stays with it. The
 /// move takes off the strip `d` deep along the side and half of each round's segment `d` deep.
 #[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
 fn a_link_s_round_ends_stay_when_its_side_moves() {
     all_fixes();
     let high = 8.0;
@@ -24443,6 +24446,7 @@ fn a_translated_side_whose_rounds_another_part_would_cut_is_refused() {
 }
 
 /// The 42 x 44 x 56 block of solidcraft#33985, its vertical edges rounded 12 and its top rim 3.
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
 fn rimmed_block() -> Body {
     let centres = [[12.0, 12.0], [30.0, 12.0], [30.0, 32.0], [12.0, 32.0]];
     let (b, middles) = hull_prism(&centres, &[12.0; 4], 56.0);
@@ -24464,6 +24468,7 @@ fn rimmed_block() -> Body {
 /// moves with its rounds: the volume falls by the block's section times the move. Lowered
 /// further, that edge would run across the stub and the wall's outline cross itself: refused.
 #[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
 fn a_top_with_a_rounded_rim_is_not_lowered_across_a_stub_on_the_wall() {
     all_fixes();
     let section = 40.0 * 30.0 - (4.0 - PI) * 16.0;
@@ -24493,7 +24498,7 @@ fn a_top_with_a_rounded_rim_is_not_lowered_across_a_stub_on_the_wall() {
                 let up = [0.0, 0.0, 1.0];
                 transform_face(&b, &o, top, [0.0, 0.0, d], [0.0; 3], up, 0.0).map(|_| ())
             } else {
-                offset_faces(&b, &o, &[top], d).map(|_| ())
+                offset_faces(&b, &o, &[top], d)
             };
             let what = format!("{d}, transform {transform}: {moved:?}, {}", volume(&b));
             assert_eq!(moved.is_ok(), builds, "{what}");
@@ -24626,6 +24631,7 @@ fn a_side_under_a_rounded_rim_moved_over_a_whole_piece_is_refused() {
 /// in, and that end stays (solidcraft#37278). The move takes the strip from the notch to the
 /// small end's tangent point and half that round's segment.
 #[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
 fn the_small_end_of_a_cut_link_stays_when_its_side_moves() {
     use crate::sweep::{extrude, Curve, DraftCorner};
     all_fixes();

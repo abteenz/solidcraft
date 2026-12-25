@@ -924,10 +924,21 @@ pub struct OffsetFacesExecutive {
     /// (not in the fork, tangency-labs/solidcraft#37278) What becomes of the rounds only the trim
     /// tells of.
     trimmed: TrimmedRounds,
-    /// (not in the fork, tangency-labs/solidcraft#34093) Whether a move that another part of the
-    /// body would cut a round in is refused ([`cut_in_sharp`]): Transform Face, which made no
+    /// (not in the fork, tangency-labs/solidcraft#34093) What becomes of a move that another
+    /// part of the body would cut a round in ([`cut_in_sharp`]): Transform Face, which made no
     /// such move before its rounds followed. Offset Face makes it as it always has.
-    rounds_whole: bool,
+    cut_rounds: CutRounds,
+}
+
+/// Not in the fork (tangency-labs/solidcraft#34093): what becomes of a move in which a followed
+/// round is cut by another part of the body, lost with a feature, or stops short at a cut.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum CutRounds {
+    /// It is made, as Offset Face always has.
+    #[default]
+    Made,
+    /// It is refused: Transform Face, which made no such move before its rounds followed.
+    Refused,
 }
 
 /// Not in the fork (tangency-labs/solidcraft#37278): what a move does with the rounds only the trim
@@ -958,6 +969,19 @@ enum Recognised {
     EndOfLink([FaceId; 2]),
     /// A blend that cannot be taken off and put back, and why.
     Unsupported(&'static str),
+}
+
+/// Not in the fork: what the rounds beside a moved face are to its stretch
+/// ([`OffsetFacesExecutive::beside`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Beside {
+    /// They move with the face.
+    Follows,
+    /// They may, but one is a round only the trim tells of ([`trimmed_fillet`]), or one between
+    /// faces so near parallel that it blends no edge ([`Recognised::NoEdge`]).
+    OrdinaryFirst,
+    /// One stays where it is: no stretch.
+    Stays,
 }
 
 /// Whether `e` stops the work itself (a cancel, or the work limit spent), so no other
@@ -5832,7 +5856,7 @@ impl OffsetFacesExecutive {
     ///   neighbours ([`stretch::pieces::try_plan`]), the stretch in pieces (an end under a
     ///   turned top).
     ///
-    /// Where no plan can be made, a round beside the face stays ([`Self::a_round_end_stays`]),
+    /// Where no plan can be made, a round beside the face stays ([`Self::beside`]),
     /// or the stretch leaves no valid solid, crosses another face (it reaches a hole, a slot or
     /// a boss on a face round it) or passes a separate piece or a hollow whole, and for any
     /// other move, the move is [`Self::offset_faces_or_leave_rounds`], as before. Not in the fork.
@@ -5868,7 +5892,26 @@ impl OffsetFacesExecutive {
             },
             None => None,
         };
-        if let Some(plan) = plan {
+        if let Some((plan, true)) = &plan {
+            // A round only the trim tells of (a lug's tip made by joining a cylinder), or one
+            // between nearly parallel sides, follows or is cut as the ordinary edit decides, from
+            // how far the sides meet and what the tip holds (#37278, #39074); the stretch is for a
+            // move it refuses.
+            let ordinary = b.with_rollback(
+                |b| self.offset_faces_or_leave_rounds(k, b, faces, distance),
+                Result::is_ok,
+            );
+            let first = match ordinary {
+                Err(e) if !stopped(&e) => e,
+                r => return r,
+            };
+            let (refusal, reason, followed) = (self.refusal, self.reason.clone(), self.followed);
+            return match self.stretch(k, b, plan) {
+                Err(e) if !stopped(&e) => self.stand_by(first, refusal, reason, followed),
+                r => r,
+            };
+        }
+        if let Some((plan, _)) = plan {
             match self.stretch(k, b, &plan) {
                 // The plan reads the faces round the piece, not what else stands on them: where
                 // the piece reaches a hole, a slot or a boss the topology changes, which a
@@ -5884,7 +5927,8 @@ impl OffsetFacesExecutive {
     }
 
     /// The stretch [`Self::classify`] finds for `face` moved by `t`, or `None` where a round beside the
-    /// face is one that stays ([`Self::a_round_end_stays`]).
+    /// face is one that stays ([`Self::beside`]); with it, whether a round beside the face is one
+    /// only the trim tells of, where the ordinary edit goes first.
     ///
     /// # Errors
     ///
@@ -5896,16 +5940,19 @@ impl OffsetFacesExecutive {
         face: FaceId,
         t: crate::math::Vec3,
         tol: f64,
-    ) -> Result<Option<Result<stretch::Stretch, stretch::pieces::Pieces>>> {
+    ) -> Result<Option<(Result<stretch::Stretch, stretch::pieces::Pieces>, bool)>> {
         let plan = Self::classify(k, b, face, t, tol)?;
-        if plan.is_some() && self.a_round_end_stays(k, b, face, tol)? {
+        let Some(plan) = plan else {
             return Ok(None);
-        }
-        Ok(plan)
+        };
+        Ok(match self.beside(k, b, face, tol)? {
+            Beside::Stays => None,
+            met => Some((plan, met == Beside::OrdinaryFirst)),
+        })
     }
 
-    /// Whether a round beside `face` rounds no corner between two faces, so that it stays where
-    /// it is when `face` moves, as [`Self::collect`] leaves it (tangency-labs/solidcraft#37278):
+    /// What the rounds beside `face` are to a stretch: [`Beside::Stays`] where one rounds no corner
+    /// between two faces, so that it stays where it is when `face` moves, as [`Self::collect`] leaves it (tangency-labs/solidcraft#37278):
     /// a link's large end ([`Recognised::EndOfLink`]), or the small end of a link whose large end
     /// a cut has parted from the face ([`small_end_of_cut_link`]). The body is left as it is. A
     /// round that cannot be read is none.
@@ -5913,13 +5960,7 @@ impl OffsetFacesExecutive {
     /// # Errors
     ///
     /// A cancel or the work limit spent.
-    fn a_round_end_stays(
-        &mut self,
-        k: &mut Kernel,
-        b: &mut Brep,
-        face: FaceId,
-        tol: f64,
-    ) -> Result<bool> {
+    fn beside(&mut self, k: &mut Kernel, b: &mut Brep, face: FaceId, tol: f64) -> Result<Beside> {
         let options = IdentifyFilletOptions {
             tol_3d: tol,
             tangency_tol_deg: TANGENCY_TOL_DEG,
@@ -5928,50 +5969,54 @@ impl OffsetFacesExecutive {
             want_min_max_radii: false,
         };
         let met = self.trimmed;
-        let mut stays = false;
+        let mut beside_it = Beside::Follows;
         for e in face_edges(b, face)? {
             let read = b.with_rollback(
-                |b| -> Result<bool> {
+                |b| -> Result<Beside> {
                     if !edge::is_manifold(b, e)?
                         || !edge::is_tangent_edge(k, b, e, TANGENCY_TOL_DEG, false)?
                     {
-                        return Ok(false);
+                        return Ok(Beside::Follows);
                     }
                     let Some(beside) = face_across(b, e, face)? else {
-                        return Ok(false);
+                        return Ok(Beside::Follows);
                     };
                     let id = identify_along(k, b, beside, e, &options)?;
                     if id.is_fillet {
-                        return Ok(matches!(
-                            Self::recognised(k, b, beside, &id, tol)?,
-                            Recognised::EndOfLink(_)
-                        ));
+                        return Ok(match Self::recognised(k, b, beside, &id, tol)? {
+                            Recognised::EndOfLink(_) => Beside::Stays,
+                            Recognised::NoEdge => Beside::OrdinaryFirst,
+                            _ => Beside::Follows,
+                        });
                     }
                     let Some((round, id)) = self.trimmed_beside(k, b, beside, &[face], &options)?
                     else {
-                        return Ok(false);
+                        return Ok(Beside::Follows);
                     };
-                    match Self::recognised(k, b, round, &id, tol)? {
-                        Recognised::EndOfLink(_) => Ok(true),
-                        Recognised::Blend(followed, _) => {
-                            small_end_of_cut_link(k, b, &followed, tol)
+                    Ok(match Self::recognised(k, b, round, &id, tol)? {
+                        Recognised::EndOfLink(_) => Beside::Stays,
+                        Recognised::Blend(followed, _)
+                            if small_end_of_cut_link(k, b, &followed, tol)? =>
+                        {
+                            Beside::Stays
                         }
-                        Recognised::NoEdge | Recognised::Unsupported(_) => Ok(false),
-                    }
+                        _ => Beside::OrdinaryFirst,
+                    })
                 },
                 |_| false,
             );
             match read {
                 Err(e) if stopped(&e) => return Err(e),
-                Ok(true) => {
-                    stays = true;
+                Ok(Beside::Stays) => {
+                    beside_it = Beside::Stays;
                     break;
                 }
-                Ok(false) | Err(_) => {}
+                Ok(Beside::OrdinaryFirst) => beside_it = Beside::OrdinaryFirst,
+                Ok(Beside::Follows) | Err(_) => {}
             }
         }
         self.trimmed = met;
-        Ok(stays)
+        Ok(beside_it)
     }
 
     /// The stretch that moves `face` by `t`, chosen from the geometry: rigid where every
@@ -6101,7 +6146,7 @@ impl OffsetFacesExecutive {
             Some(t) => self.planned(k, b, face, t, tol)?,
             None => None,
         };
-        let Some(plan) = plan else {
+        let Some((plan, _)) = plan else {
             return self.transform_with_rounds_off(k, b, face, surface, refused);
         };
         let editing = b.editing_enabled();
@@ -6161,10 +6206,13 @@ impl OffsetFacesExecutive {
         self.followed = 0;
         match refused {
             _ if follows => {
-                self.rounds_whole = true;
+                let curved = curved_faces(b)?;
+                self.cut_rounds = CutRounds::Refused;
                 let moved = self.move_onto(k, b, &[face], vec![surface]);
-                self.rounds_whole = false;
+                self.cut_rounds = CutRounds::Made;
                 moved?;
+                // a round the move extended is its cylinder again, as Offset Face leaves it
+                self.rounds_kept = local_operation::keep_analytic(k, b, &curved)?;
                 // (solidcraft#34093) the rounds come off and go back on, and the faces beside
                 // them grow to meet the moved face: a pocket floor moved or turned out through
                 // the bottom grows its walls through the bottom face, which no check above
@@ -6452,7 +6500,7 @@ impl OffsetFacesExecutive {
     ) -> Result<()> {
         // the surfaces of the rounds that follow, which must all be found again
         let mut rolled = Vec::new();
-        if self.rounds_whole {
+        if self.cut_rounds == CutRounds::Refused {
             for &f in rounds {
                 if let Some(s) = crate::topology::face::p2::surface(b, f)? {
                     rolled.push(s.clone_for_evaluation()?);
@@ -7257,16 +7305,20 @@ impl OffsetFacesExecutive {
     ) -> Result<()> {
         // 2. What each stands for, kept, and marks on the faces around it.
         self.keep_and_mark(b, &mut blends)?;
-        // (not in the fork) the cylinders as their faces hold them now, before the take-off
-        // continues them to meet at the sharp edges, and as it leaves them (a move grows
-        // those, keeping their parameters)
-        let mut rounds = curved_rounds(k, b)?;
+        let follows_transform = self.cut_rounds == CutRounds::Refused;
+        let mut curved = if follows_transform {
+            curved_faces(b)?
+        } else {
+            Vec::new()
+        };
         let with = crate::topology::brep::p1::faces(b, None)?.len();
         // 3. Each taken off, its faces met at the sharp edge.
         self.take_off(k, b, &mut blends)?;
-        rounds.extend(curved_rounds(k, b)?);
+        if follows_transform {
+            curved.extend(curved_faces(b)?);
+        }
         let taken = with.saturating_sub(crate::topology::brep::p1::faces(b, None)?.len());
-        let ends = if self.rounds_whole {
+        let ends = if self.cut_rounds == CutRounds::Refused {
             Some(sharp_ends(b, blends.len())?)
         } else {
             None
@@ -7277,7 +7329,11 @@ impl OffsetFacesExecutive {
             Move::Onto(surfaces) => Self::move_marked_onto(k, b, surfaces)?,
             Move::Nowhere => {}
         }
-        regrow_on_their_cylinders(k, b, &rounds)?;
+        // (not in the fork, tangency-labs/solidcraft#34093) A cylinder the move grew as a spline
+        // is a cylinder again before the rounds go back on: a blend put back against the spline is
+        // refused where one on the cylinder is made. Transform Face only: Offset Face's rounds go
+        // back on as they always have.
+        local_operation::keep_analytic(k, b, &curved)?;
         if blends.is_empty() {
             return FollowedBlendMark::remove_from_topology(b);
         }
@@ -7299,7 +7355,7 @@ impl OffsetFacesExecutive {
             .into_iter()
             .filter(|&f| !FollowedBlendMark::has(b, Some(EntityRef::Face(f)), MARK_BEFORE))
             .count();
-        if self.rounds_whole && new > taken {
+        if self.cut_rounds == CutRounds::Refused && new > taken {
             return Err(self.refuse(
                 OffsetFacesRefusal::NotPutBack,
                 "a blend that follows the moved face would stop short at a cut it now reaches below",
@@ -7348,6 +7404,19 @@ fn sharp_ends(b: &Brep, count: usize) -> Result<Vec<Vec<BTreeSet<i64>>>> {
     Ok(ends)
 }
 
+/// The cylinders, cones, spheres and tori `b`'s faces lie on ([`local_operation::curved_supports`]).
+///
+/// # Errors
+///
+/// [`SolidError::NotFound`] for a dangling id.
+fn curved_faces(b: &Brep) -> Result<Vec<AnalyticSupport>> {
+    Ok(local_operation::curved_supports(
+        crate::topology::brep::p1::faces(b, None)?
+            .into_iter()
+            .filter_map(|f| b.face(f).ok()?.surface.as_ref()),
+    ))
+}
+
 /// Not in the fork (tangency-labs/solidcraft#34093): whether a sharp edge has an end `after` the
 /// move that it had not `before` it ([`sharp_ends`]): another part of the body cuts it. That part
 /// has grown into the sharp corner, which the blend, put back on the rest of the edge only,
@@ -7357,539 +7426,6 @@ fn cut_in_sharp(before: &[Vec<BTreeSet<i64>>], after: &[Vec<BTreeSet<i64>>]) -> 
         .iter()
         .zip(after)
         .any(|(was, is)| is.iter().any(|end| !was.contains(end)))
-}
-
-/// Not in the fork: the surfaces of `b`'s faces on a cylinder (a cone of semi-angle 0
-/// included), for [`regrow_on_their_cylinders`]; but none on a cylinder a B-spline face of
-/// `b` already lies on, so a spline there before the move stays one.
-///
-/// # Errors
-///
-/// Those of the face queries and of [`lies_on`].
-fn curved_rounds(k: &Kernel, b: &Brep) -> Result<Vec<Surface>> {
-    let mut found: Vec<(AnalyticSupport, Surface)> = Vec::new();
-    let mut splines = Vec::new();
-    for f in crate::topology::brep::p1::faces(b, None)? {
-        let Some(surface) = crate::topology::face::p2::surface(b, f)? else {
-            continue;
-        };
-        if matches!(surface.kind(), SurfaceKind::BSpline(_)) {
-            if let Some(form) = as_b_spline(k, surface)? {
-                splines.push(form.into_owned());
-            }
-            continue;
-        }
-        let Some(support) = AnalyticSupport::of(surface) else {
-            continue;
-        };
-        // a round's cylinder (a fillet's is a cone of semi-angle 0); not a true cone, such
-        // as a chamfer's, whose continuation along its axis narrows to its apex
-        let cylinder = match support {
-            AnalyticSupport::Cylinder { .. } => true,
-            AnalyticSupport::Cone { semi_angle_deg, .. } => semi_angle_deg == 0.0,
-            _ => false,
-        };
-        if cylinder {
-            found.push((support, surface.clone()));
-        }
-    }
-    let mut out = Vec::new();
-    for (support, surface) in found {
-        let implicit = support.implicit();
-        let mut taken = false;
-        for form in &splines {
-            if crate::surface::implicit::lies_on(form, &implicit)? {
-                taken = true;
-                break;
-            }
-        }
-        if !taken {
-            out.push(surface);
-        }
-    }
-    Ok(out)
-}
-
-/// Not in the fork: each B-spline face of `b` that a face move left lying on one of the
-/// cylinders or cones `rounds` had before the move ([`curved_rounds`]), put back on that
-/// cylinder or cone, continued along its axis to hold the face ([`Surface::continued`]:
-/// the same analytic surface over a wider box), its UV trims made again on it. The local
-/// operation grows a neighbour that must reach further than its surface goes by its own
-/// net continued (`extended_by_margin`): a B-spline keeping the face's parameters ([`same_parameters`] finds which face it was), round
-/// the axis too, so no longer the cylinder's parametrisation. A plane's box is unbounded,
-/// so only a curved neighbour is outgrown. Left as a spline, a round so grown cannot be
-/// continued exactly when its rounds come off again, and a round put back against it is
-/// judged as against a spline. The face's points do not move: its net lies on the
-/// cylinder ([`lies_on`]), and its edges stay as they are. A face whose trims do not come
-/// out on the cylinder keeps its spline.
-///
-/// # Errors
-///
-/// Those of the face and topology queries; an unported or cancelled continuation or trim.
-fn regrow_on_their_cylinders(k: &mut Kernel, b: &mut Brep, rounds: &[Surface]) -> Result<()> {
-    if rounds.is_empty() {
-        return Ok(());
-    }
-    let tol = crate::geom::tol::brep_zone_tol_3d(k, b, crate::geom::tol::SmallTopoType::default());
-    for f in crate::topology::brep::p1::faces(b, None)? {
-        let Some(surface) = crate::topology::face::p2::surface(b, f)?.cloned() else {
-            continue;
-        };
-        if let SurfaceKind::Cone(_) = surface.kind() {
-            // a cylinder the move continued itself, as the same cylinder over a longer box
-            for round in rounds {
-                if !same_cylinder(&surface, round, tol)
-                    || !outgrows(k, &surface, round, tol)?
-                    || !covers_arc(k, &surface, round)?
-                {
-                    continue;
-                }
-                match b.with_rollback(
-                    |b| shorten_one(k, b, f, round, &surface, tol),
-                    |r| matches!(r, Ok(true)),
-                ) {
-                    Ok(true) => break,
-                    Err(e) if e.is_unported_or_cancelled() => return Err(e),
-                    _ => {}
-                }
-            }
-            continue;
-        }
-        if !matches!(surface.kind(), SurfaceKind::BSpline(_)) {
-            continue;
-        }
-        let Some(form) = as_b_spline(k, &surface)? else {
-            continue;
-        };
-        let form = form.into_owned();
-        for round in rounds {
-            let Some(support) = AnalyticSupport::of(round) else {
-                continue;
-            };
-            if !crate::surface::implicit::lies_on(&form, &support.implicit())?
-                || !same_parameters(k, &surface, round, tol)?
-            {
-                continue;
-            }
-            match b.with_rollback(
-                |b| regrow_one(k, b, f, round, &surface, &form),
-                |r| matches!(r, Ok(true)),
-            ) {
-                Ok(true) => break,
-                Err(e) if e.is_unported_or_cancelled() => return Err(e),
-                _ => {}
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Whether `spline` is `round` grown keeping its parameters: at the middle and two
-/// opposite corners of `round`'s box (its NURBS parameters) both are at the same point,
-/// within `tol`. The local operation grows a face so, so this pairs a grown face with the
-/// face it was, where two faces share one cylinder (the two halves of a hole).
-///
-/// # Errors
-///
-/// Those of the domain query and the evaluations.
-fn same_parameters(k: &Kernel, spline: &Surface, round: &Surface, tol: f64) -> Result<bool> {
-    let dom = round.natural_uv_domain_with_nurb(k)?;
-    for (u, v) in [(0.5, 0.5), (0.0, 0.0), (1.0, 1.0)] {
-        let at = dom.evaluate(u, v);
-        let q = round.evaluate_point(k, at)?;
-        match spline.evaluate_point(k, at) {
-            Ok(p) if (p - q).length() <= tol => {}
-            Err(e) if e.is_unported_or_cancelled() => return Err(e),
-            _ => return Ok(false),
-        }
-    }
-    Ok(true)
-}
-
-/// Where along `ends`' axis (from its origin) the two ends of `s`'s box lie, lower first;
-/// `None` for no cylinder or no two ends.
-///
-/// # Errors
-///
-/// Those of [`axial_ends`].
-fn axial_range_in(k: &Kernel, s: &Surface, ends: &AxialEnds) -> Result<Option<(f64, f64)>> {
-    let Some(own) = axial_ends(k, s)? else {
-        return Ok(None);
-    };
-    let shift = (own.origin - ends.origin).dot(ends.axis);
-    Ok(Some((own.lower.1 + shift, own.upper.1 + shift)))
-}
-
-/// Whether `a` and `b` are one cylinder (a cone of semi-angle 0 included): the same
-/// radius and axis line, within `tol`, wherever along the axis each is placed (a take-off
-/// continuing a cylinder may place it again further along).
-fn same_cylinder(a: &Surface, b: &Surface, tol: f64) -> bool {
-    let read = |s: &Surface| match AnalyticSupport::of(s)? {
-        AnalyticSupport::Cone {
-            placement,
-            base_radius,
-            semi_angle_deg: 0.0,
-        } => {
-            let axis = placement.z_axis().unitize().ok()?;
-            Some((placement.origin(), axis, base_radius))
-        }
-        AnalyticSupport::Cylinder { placement, radius } => {
-            let axis = placement.z_axis().unitize().ok()?;
-            Some((placement.origin(), axis, radius))
-        }
-        _ => None,
-    };
-    let (Some((oa, xa, ra)), Some((ob, xb, rb))) = (read(a), read(b)) else {
-        return false;
-    };
-    let d = ob - oa;
-    (ra - rb).abs() <= tol && xa.cross(xb).length() <= 1e-9 && (d - xa * d.dot(xa)).length() <= tol
-}
-
-/// Whether the cylinder `surface` runs past `round` (the same cylinder before a move)
-/// along the axis at either end by more than `tol`.
-///
-/// # Errors
-///
-/// Those of [`axial_ends`].
-fn outgrows(k: &Kernel, surface: &Surface, round: &Surface, tol: f64) -> Result<bool> {
-    let Some(ends) = axial_ends(k, round)? else {
-        return Ok(false);
-    };
-    let Some((lo, hi)) = axial_range_in(k, surface, &ends)? else {
-        return Ok(false);
-    };
-    Ok(lo < ends.lower.1 - tol || hi > ends.upper.1 + tol)
-}
-
-/// Whether the cylinder `a` covers the arc of `b` (one support) round the axis: the direction
-/// from the axis to the middle of `b`'s box is within `a`'s arc. Continued along the axis, a
-/// cylinder keeps its arc; joined again after a take-off it may also reach a little further
-/// round (tangency-labs/solidcraft#36806), so the middles need not be the same. The two halves
-/// of a hole have their middles outside each other's arcs.
-///
-/// # Errors
-///
-/// Those of [`axial_ends`], the domain queries and the evaluations.
-fn covers_arc(k: &Kernel, a: &Surface, b: &Surface) -> Result<bool> {
-    let Some(ends) = axial_ends(k, b)? else {
-        return Ok(false);
-    };
-    let radial = |s: &Surface, at: f64| -> Result<Option<crate::math::Vec3>> {
-        let dom = s.natural_uv_domain_with_nurb(k)?;
-        let p = s.evaluate_point(k, dom.evaluate(at, at))? - ends.origin;
-        Ok((p - ends.axis * p.dot(ends.axis)).unitize().ok())
-    };
-    // (a corner of the box is at one end of the arc, half the arc from its middle)
-    Ok(match (radial(a, 0.5)?, radial(a, 0.0)?, radial(b, 0.5)?) {
-        (Some(middle), Some(end), Some(other)) => middle.dot(other) > middle.dot(end),
-        _ => false,
-    })
-}
-
-/// [`regrow_on_their_cylinders`] for a face `f` a move left on `surface`, its cylinder
-/// `round` continued over a box longer than the face: `round` continued only as far as
-/// the face's trims (made again on `surface`) reach, and no shorter than `round` was, put
-/// on `f`, and `f`'s trims made on it. `Ok(false)` where nothing would get shorter by more
-/// than `tol`, a continuation is refused or a trim does not come out.
-///
-/// # Errors
-///
-/// Those of the face and trim queries; an unported or cancelled continuation or trim.
-fn shorten_one(
-    k: &mut Kernel,
-    b: &mut Brep,
-    f: FaceId,
-    round: &Surface,
-    surface: &Surface,
-    tol: f64,
-) -> Result<bool> {
-    let Some(ends) = axial_ends(k, round)? else {
-        return Ok(false);
-    };
-    let Some(own) = axial_ends(k, surface)? else {
-        return Ok(false);
-    };
-    let owner = surface.owner().unwrap_or_else(|| {
-        let entity = EntityRef::Face(f);
-        crate::topology::owner_identity_of(
-            b.naming(),
-            b.geometry_owner_keys().get(&entity).copied(),
-            entity,
-        )
-    });
-    // the face's own box, from trims made again on the surface it is on
-    if !put_on(k, b, f, surface.clone(), owner)? {
-        return Ok(false);
-    }
-    let held = b.face(f)?.uv_domain;
-    let Some((lo, hi)) = axial_ends_over(k, surface, &held, &own)? else {
-        return Ok(false);
-    };
-    let shift = (own.origin - ends.origin).dot(ends.axis);
-    let (lo, hi) = (
-        (lo + shift).min(ends.lower.1),
-        (hi + shift).max(ends.upper.1),
-    );
-    let (now_lo, now_hi) = (own.lower.1 + shift, own.upper.1 + shift);
-    if now_lo >= lo - tol && now_hi <= hi + tol {
-        return Ok(false);
-    }
-    let Some(tight) = continued_axially(k, round, &ends, lo, hi)? else {
-        return Ok(false);
-    };
-    put_on(k, b, f, tight, owner)
-}
-
-/// [`regrow_on_their_cylinders`] for one face `f`: `round` continued along its axis just
-/// far enough to hold `f`, put on `f` in place of `old`, and `f`'s trims made on it. First
-/// continued as far as `form` (the spline `old` it replaces) reaches past each end (bounded
-/// by its control points: a rational net with positive weights lies in their hull), so the
-/// face's trims come out on it; then, from `round` again, only as far as the box those
-/// trims hold, as a round made by a fillet holds its face: a face along a loop is
-/// continued past its surface's box when its rounds come off, and a box far past the face
-/// would carry that continuation far past the loop. `Ok(false)` where a continuation is
-/// refused or a trim does not come out.
-///
-/// # Errors
-///
-/// Those of the face and trim queries; an unported or cancelled continuation or trim.
-fn regrow_one(
-    k: &mut Kernel,
-    b: &mut Brep,
-    f: FaceId,
-    round: &Surface,
-    old: &Surface,
-    form: &crate::nurbs::b_spline_surface::BSplineSurface,
-) -> Result<bool> {
-    let Some(ends) = axial_ends(k, round)? else {
-        return Ok(false);
-    };
-    // the spline's reach along the axis, from its control points
-    let (nu, nv, points) = form.control_points()?;
-    if points.len() != nu * nv || points.is_empty() {
-        return Ok(false);
-    }
-    let (mut low, mut high) = (f64::INFINITY, f64::NEG_INFINITY);
-    for c in &points {
-        let w = if c.w == crate::nurbs::math::NOW {
-            1.0
-        } else {
-            c.w
-        };
-        let z = if c.z == crate::nurbs::math::NOZ {
-            0.0
-        } else {
-            c.z
-        };
-        if !(w.is_finite() && w > 0.0) {
-            return Ok(false);
-        }
-        let at = (crate::math::Vec3::new(c.x, c.y, z) * (1.0 / w) - ends.origin).dot(ends.axis);
-        low = low.min(at);
-        high = high.max(at);
-    }
-    // the face's own identity, as the B-rep names it: the grown spline may carry none
-    let owner = old.owner().unwrap_or_else(|| {
-        let entity = EntityRef::Face(f);
-        crate::topology::owner_identity_of(
-            b.naming(),
-            b.geometry_owner_keys().get(&entity).copied(),
-            entity,
-        )
-    });
-    let Some(wide) = continued_axially(k, round, &ends, low, high)? else {
-        return Ok(false);
-    };
-    if !put_on(k, b, f, wide, owner)? {
-        return Ok(false);
-    }
-    // the box the face's trims hold, along the axis
-    let surface = crate::topology::face::p2::surface(b, f)?
-        .ok_or_else(|| failed(OffsetFailure::FaceHasNoSurface { face: f }))?
-        .clone();
-    let held = b.face(f)?.uv_domain;
-    let Some(on_face) = axial_ends_over(k, &surface, &held, &ends)? else {
-        return Ok(false);
-    };
-    let Some(tight) = continued_axially(k, round, &ends, on_face.0, on_face.1)? else {
-        return Ok(false);
-    };
-    put_on(k, b, f, tight, owner)
-}
-
-/// A cylinder's or cone's axis, and its box's two sides that end it along the axis (with
-/// where each lies along the axis, from the axis' origin), lower first.
-struct AxialEnds {
-    origin: crate::math::Vec3,
-    axis: crate::math::Vec3,
-    lower: (crate::surface::side::BoxSide, f64),
-    upper: (crate::surface::side::BoxSide, f64),
-}
-
-/// The axis of the cone or cylinder `round` and the sides of its natural box that end it
-/// along the axis ([`crate::surface::extend::round_the_axis`] `Some(false)`); `None` for
-/// another surface or a box with no two such sides.
-///
-/// # Errors
-///
-/// Those of the domain and evaluation queries.
-fn axial_ends(k: &Kernel, round: &Surface) -> Result<Option<AxialEnds>> {
-    let SurfaceKind::Cone(cone) = round.kind() else {
-        return Ok(None);
-    };
-    let origin = cone.rev.position.origin();
-    let Ok(axis) = cone.rev.position.z_axis().unitize() else {
-        return Ok(None);
-    };
-    let dom = round.natural_uv_domain_with_nurb(k)?;
-    let mut sides = Vec::new();
-    for side in crate::surface::side::BoxSide::ALL {
-        if crate::surface::extend::round_the_axis(round, side) == Some(false) {
-            sides.push((side, along(k, round, &dom, side, origin, axis)?));
-        }
-    }
-    let (a, b) = match sides.as_slice() {
-        [x, y] if x.1 <= y.1 => (*x, *y),
-        [x, y] => (*y, *x),
-        _ => return Ok(None),
-    };
-    Ok(Some(AxialEnds {
-        origin,
-        axis,
-        lower: a,
-        upper: b,
-    }))
-}
-
-/// Where the middle of side `side` of the box `dom` of `s` lies along `axis` from `origin`.
-///
-/// # Errors
-///
-/// Those of the evaluation.
-fn along(
-    k: &Kernel,
-    s: &Surface,
-    dom: &crate::geom::extent2d::Extent2d,
-    side: crate::surface::side::BoxSide,
-    origin: crate::math::Vec3,
-    axis: crate::math::Vec3,
-) -> Result<f64> {
-    use crate::surface::side::BoxSide;
-    let mid = dom.evaluate(0.5, 0.5);
-    let at = match side {
-        BoxSide::UMin => crate::math::Point2::new(dom.min.x, mid.y),
-        BoxSide::UMax => crate::math::Point2::new(dom.max.x, mid.y),
-        BoxSide::VMin => crate::math::Point2::new(mid.x, dom.min.y),
-        BoxSide::VMax => crate::math::Point2::new(mid.x, dom.max.y),
-    };
-    Ok((s.evaluate_point(k, at)? - origin).dot(axis))
-}
-
-/// Where the box `dom` of `s` (a continuation of the cylinder `ends` reads, so with the
-/// same sides ending it along the axis) ends along the axis: its lower and upper end.
-/// `None` where the two do not come out in order.
-///
-/// # Errors
-///
-/// Those of the evaluation.
-fn axial_ends_over(
-    k: &Kernel,
-    s: &Surface,
-    dom: &crate::geom::extent2d::Extent2d,
-    ends: &AxialEnds,
-) -> Result<Option<(f64, f64)>> {
-    let lo = along(k, s, dom, ends.lower.0, ends.origin, ends.axis)?;
-    let hi = along(k, s, dom, ends.upper.0, ends.origin, ends.axis)?;
-    Ok((lo.is_finite() && hi.is_finite() && lo <= hi).then_some((lo, hi)))
-}
-
-/// `round` continued along its axis ([`Surface::continued`]) to run from `low` to `high`
-/// along it, each end only where it does not reach that far already. `None` where a
-/// continuation is refused.
-///
-/// # Errors
-///
-/// Those of the domain query; an unported or cancelled continuation.
-fn continued_axially(
-    k: &Kernel,
-    round: &Surface,
-    ends: &AxialEnds,
-    low: f64,
-    high: f64,
-) -> Result<Option<Surface>> {
-    if !(low.is_finite() && high.is_finite()) {
-        return Ok(None);
-    }
-    let mut grown = round.clone();
-    for (side, past) in [
-        (ends.lower.0, ends.lower.1 - low),
-        (ends.upper.0, high - ends.upper.1),
-    ] {
-        if past <= 0.0 || past.is_nan() {
-            continue;
-        }
-        let dom = grown.natural_uv_domain_with_nurb(k)?;
-        grown = match grown.continued(k, &dom, side, past) {
-            Ok(g) => g,
-            Err(e) if e.is_unported_or_cancelled() => return Err(e),
-            Err(_) => return Ok(None),
-        };
-    }
-    Ok(Some(grown))
-}
-
-/// `surface` (owned by `owner`) put on face `f`, `f`'s trims made on it and its box set to
-/// theirs. `Ok(false)` where a trim does not come out.
-///
-/// # Errors
-///
-/// Those of the face queries; an unported or cancelled trim.
-fn put_on(
-    k: &mut Kernel,
-    b: &mut Brep,
-    f: FaceId,
-    mut surface: Surface,
-    owner: crate::geom::object::ObjectRef,
-) -> Result<bool> {
-    surface.set_owner(Some(owner));
-    let natural = surface.natural_uv_domain_with_nurb(k)?;
-    b.face_mut(f)?.surface = Some(surface);
-    b.sync_face_surface_tolerance(f)?;
-    crate::topology::face::p2::set_uv_domain(b, f, &natural)?;
-    crate::topology::trimming_tools::clear_uv_trim_curves(b, f)?;
-    let before = tolerances(b)?;
-    match crate::topology::face::p3::create_uv_trim_curves(k, b, f, true, None) {
-        Ok(_) => {}
-        Err(e) if e.is_unported_or_cancelled() => return Err(e),
-        Err(_) => return Ok(false),
-    }
-    // the faces across `f`'s edges lost their trims of those edges with `f`'s
-    match retrim_faces_across(k, b, &[f], true) {
-        Ok(()) => {}
-        Err(e) if e.is_unported_or_cancelled() => return Err(e),
-        Err(_) => return Ok(false),
-    }
-    // the surface holds the face's own points: a trim that meets its edges only within a
-    // tolerance grown to cover the gap is on the wrong surface, and the face keeps its own
-    if tolerances(b)?
-        .iter()
-        .zip(&before)
-        .any(|(now, was)| now > was)
-    {
-        return Ok(false);
-    }
-    let domain = match crate::topology::face::p1::calculate_uv_domain_from_uv_trim_curves(
-        k, b, f, false, false, false,
-    ) {
-        Ok(d) => d.domain,
-        Err(e) if e.is_unported_or_cancelled() => return Err(e),
-        Err(_) => return Ok(false),
-    };
-    crate::topology::face::p2::set_uv_domain(b, f, &domain)?;
-    b.face_mut(f)?.rectangular_trim = crate::topology::face::p2::UNSURE;
-    b.refresh_cached_topology();
-    Ok(true)
 }
 
 // ---- features standing on a followed blend ----------------------------------------------
@@ -10399,101 +9935,6 @@ mod tests {
             }
         }
         out
-    }
-
-    /// Not in the fork: a round's own cylinder put back on its face ([`put_on`], as
-    /// [`regrow_on_their_cylinders`] does) keeps the trim of every edge use: the faces across
-    /// the round's edges keep theirs too.
-    #[test]
-    fn a_round_put_back_on_its_cylinder_keeps_the_trims_across_its_edges() {
-        let (mut k, mut b) = block_rounded(12.0, 5.0);
-        let round = *b
-            .face_list()
-            .iter()
-            .find(|&&f| {
-                matches!(
-                    crate::topology::face::p2::surface(&b, f).unwrap().map(Surface::kind),
-                    Some(SurfaceKind::Cone(c)) if c.cylinder || c.semi_angle_deg == 0.0
-                )
-            })
-            .unwrap();
-        let surface = crate::topology::face::p2::surface(&b, round)
-            .unwrap()
-            .unwrap()
-            .clone();
-        let entity = EntityRef::Face(round);
-        let owner = surface.owner().unwrap_or_else(|| {
-            crate::topology::owner_identity_of(
-                b.naming(),
-                b.geometry_owner_keys().get(&entity).copied(),
-                entity,
-            )
-        });
-        assert!(untrimmed_uses(&b).is_empty(), "the input");
-        assert!(put_on(&mut k, &mut b, round, surface, owner).unwrap());
-        assert!(
-            untrimmed_uses(&b).is_empty(),
-            "edge uses without a trim: {:?}",
-            untrimmed_uses(&b)
-        );
-    }
-
-    /// Not in the fork: a cylinder that stands off a round's edges by three times their
-    /// vertices' tolerance is not put on the round by raising those tolerances to cover the
-    /// gap ([`put_on`] gives `false`, and [`regrow_on_their_cylinders`] keeps the spline):
-    /// the cylinder a regrow puts on holds the face's own points, so a gap it would need a
-    /// larger tolerance for is the wrong cylinder.
-    #[test]
-    fn a_cylinder_off_its_round_is_not_put_on_by_raising_tolerances() {
-        let (mut k, mut b) = block_rounded(12.0, 5.0);
-        let round = *b
-            .face_list()
-            .iter()
-            .find(|&&f| {
-                matches!(
-                    crate::topology::face::p2::surface(&b, f).unwrap().map(Surface::kind),
-                    Some(SurfaceKind::Cone(c)) if c.cylinder || c.semi_angle_deg == 0.0
-                )
-            })
-            .unwrap();
-        let mut surface = crate::topology::face::p2::surface(&b, round)
-            .unwrap()
-            .unwrap()
-            .clone();
-        let axis = match surface.kind() {
-            SurfaceKind::Cone(c) => c.rev.position.z_axis().unitize().unwrap(),
-            _ => unreachable!(),
-        };
-        let across = axis
-            .cross(if axis.x.abs() < 0.9 {
-                Vec3::new(1.0, 0.0, 0.0)
-            } else {
-                Vec3::new(0.0, 1.0, 0.0)
-            })
-            .unitize()
-            .unwrap();
-        let before = vertex_tolerances(&b);
-        let gap = 3.0 * before.values().copied().fold(0.0_f64, f64::max);
-        let mut shift = crate::geom::axis2_placement::Axis2Placement::IDENTITY;
-        shift.translate(across * gap);
-        surface.transform(&k, &shift, None).unwrap();
-        let entity = EntityRef::Face(round);
-        let owner = surface.owner().unwrap_or_else(|| {
-            crate::topology::owner_identity_of(
-                b.naming(),
-                b.geometry_owner_keys().get(&entity).copied(),
-                entity,
-            )
-        });
-        let put = put_on(&mut k, &mut b, round, surface, owner).unwrap();
-        let grown: Vec<_> = vertex_tolerances(&b)
-            .into_iter()
-            .filter(|(v, t)| before.get(v).is_some_and(|was| t > was))
-            .collect();
-        assert!(
-            !put || grown.is_empty(),
-            "put on with grown tolerances: {grown:?}"
-        );
     }
 
     /// Not in the fork: a ring face grows along the stretch by the reach its moved boundary
