@@ -24462,6 +24462,46 @@ fn rimmed_block() -> Body {
     b
 }
 
+/// The top of a 20 x 20 x 40 block, rounded 6 at its corners and round its top, turned about a line
+/// across it and then moved out 2: the block's section 400 - (4 - pi) 36 times 2 / cos(turn) more.
+/// At 45 degrees the rounds go back on only beside the cylinders the move grew, made cylinders
+/// again first, once every other way to make the move is refused (solidcraft#33987).
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_turned_top_with_a_rounded_rim_moves_again() {
+    all_fixes();
+    let section = 400.0 - (4.0 - PI) * 36.0;
+    for turn in [5.0_f64, 20.0, 45.0] {
+        let centres = [[6.0, 6.0], [14.0, 6.0], [14.0, 14.0], [6.0, 14.0]];
+        let (b, middles) = hull_prism(&centres, &[6.0; 4], 40.0);
+        let k = 6.0 * (1.0 - 0.5_f64.sqrt());
+        let turns = [(k, k), (20.0 - k, k), (20.0 - k, 20.0 - k), (k, 20.0 - k)];
+        let rim: Vec<usize> = middles
+            .iter()
+            .map(|m| [m[0], m[1], 40.0])
+            .chain(turns.iter().map(|&(x, y)| [x, y, 40.0]))
+            .map(|at| edge_at(&b, at))
+            .collect();
+        blend(&b, Blend::Round, &rim, &[6.0; 8], &[], Corners::Filled).unwrap();
+        let on_top = [10.0, 10.0, 40.0];
+        let o = order(&b);
+        let top = through(&b, &o, on_top);
+        let along = [1.0, 0.0, 0.0];
+        transform_face(&b, &o, top, [0.0; 3], on_top, along, turn.to_radians()).unwrap();
+        let v0 = volume(&b);
+        let o = order(&b);
+        // (off the axis, towards the low side: the round on the high one is wider)
+        let low = [10.0, 7.0, 40.0 - 3.0 * turn.to_radians().tan()];
+        let top = through(&b, &o, low);
+        offset_faces(&b, &o, &[top], 2.0).unwrap_or_else(|e| panic!("{turn} deg: {e:?}"));
+        let want = v0 + 2.0 * section / turn.to_radians().cos();
+        let got = volume(&b);
+        assert!(rel(got, want) < 1e-9, "{turn} deg: {got} not {want}");
+        assert_eq!(b.counts().unwrap()[0], 18, "{turn} deg");
+        b.check_solid().unwrap();
+    }
+}
+
 /// The top of a block rounded 4 at its corners and 2 round its top and bottom, over a stub on
 /// its back wall that reaches down into the bottom round, so that the wall has one outline round
 /// both. Lowered until the round's lower edge is 1.5 above the stub's top, or lies on it, the top

@@ -5742,7 +5742,8 @@ pub(crate) fn curved_supports<'a>(
 /// extension adds round the axis are arcs at a parameter the analytic surface does not have. A
 /// net the kernel does not prove on the surface stays a B-spline, whole
 /// ([`AnalyticSupport::build_unless_found_stands`]), and so does one that closes on itself.
-/// For the end of an operation: the steps of one read the net they left.
+/// For the end of an operation: the steps of one read the net they left. (Offset Face's rounds go
+/// back on beside it in Transform Face, and in a move refused beside the net.)
 /// A cylinder the operation left as a cone of no angle is named a cylinder again.
 /// Returns the axes of the faces that got their surface back, each face's a point on it and its
 /// direction (of a sphere, its centre and its placement's axis).
@@ -5813,11 +5814,11 @@ fn analytic_again(
     let whole = net.natural_uv_domain();
     // (a point off the surface: the proof would refuse it, at more cost)
     let at = surface.evaluate_point(k, whole.evaluate(0.5, 0.5))?;
-    let mut near = analytic
+    let near: Vec<&AnalyticSupport> = analytic
         .iter()
         .filter(|support| passes_near(&support.implicit(), at, b.tolerance()))
-        .peekable();
-    if near.peek().is_none() {
+        .collect();
+    if near.is_empty() {
         return Ok(None);
     }
     // (a full turn is not extended round its axis, and its seam is read on the net)
@@ -5830,8 +5831,14 @@ fn analytic_again(
         return Ok(None);
     };
     let whole = used.natural_uv_domain();
+    for support in &near {
+        if let Some(found) = support.build_unless_found_stands(k, &used, None)? {
+            return Ok(surface.in_its_place(found).map(|placed| (placed, whole)));
+        }
+    }
+    // (tangency-labs/solidcraft#33987) none as it stands: one turned about its axis
     for support in near {
-        for support in std::iter::once(*support).chain(turned_to_ends(support, &used)?) {
+        for support in turned_to_ends(support, &used)? {
             if let Some(found) = support.build_unless_found_stands(k, &used, None)? {
                 return Ok(surface.in_its_place(found).map(|placed| (placed, whole)));
             }
