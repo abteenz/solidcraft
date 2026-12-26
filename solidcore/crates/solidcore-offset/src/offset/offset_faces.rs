@@ -928,6 +928,22 @@ pub struct OffsetFacesExecutive {
     /// part of the body would cut a round in ([`cut_in_sharp`]): Transform Face, which made no
     /// such move before its rounds followed. Offset Face makes it as it always has.
     cut_rounds: CutRounds,
+    /// (not in the fork, tangency-labs/solidcraft#33987) What the rounds go back on beside.
+    beside_grown: BesideGrown,
+}
+
+/// Not in the fork (tangency-labs/solidcraft#33987): how the rounds go back on beside a cylinder
+/// that the move grew as a spline.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum BesideGrown {
+    /// Beside the spline, as Offset Face always has; no round refused there yet.
+    #[default]
+    Spline,
+    /// Beside the spline, and a round was refused there.
+    SplineRefused,
+    /// Beside the cylinder it is, made again first
+    /// ([`OffsetFacesExecutive::offset_faces_on_cylinders`]).
+    Cylinder,
 }
 
 /// Not in the fork (tangency-labs/solidcraft#34093): what becomes of a move in which a followed
@@ -5844,6 +5860,31 @@ impl OffsetFacesExecutive {
         r
     }
 
+    /// Not in the fork (tangency-labs/solidcraft#33987): the move [`Self::offset_faces`] has just
+    /// refused, made again from the body as it was with the rounds put back beside the cylinders
+    /// the move grew as splines, made cylinders again first ([`local_operation::keep_analytic`]).
+    /// `None`, nothing tried, where no round was refused there. For a caller whose every other way
+    /// to make the move is refused: a move one of them makes keeps its result.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::offset_faces`].
+    pub fn offset_faces_on_cylinders(
+        &mut self,
+        k: &mut Kernel,
+        b: &mut Brep,
+        faces: &[FaceId],
+        distance: f64,
+    ) -> Result<Option<()>> {
+        if self.beside_grown != BesideGrown::SplineRefused {
+            return Ok(None);
+        }
+        self.beside_grown = BesideGrown::Cylinder;
+        let made = self.offset_faces(k, b, faces, distance);
+        self.beside_grown = BesideGrown::Spline;
+        made.map(Some)
+    }
+
     /// The move of `faces`, its construction chosen from the geometry before any is built
     /// (`solidcore/AGENTS.md` §4b). One plane face moved by a translation `t`:
     ///
@@ -5860,6 +5901,8 @@ impl OffsetFacesExecutive {
     /// or the stretch leaves no valid solid, crosses another face (it reaches a hole, a slot or
     /// a boss on a face round it) or passes a separate piece or a hollow whole, and for any
     /// other move, the move is [`Self::offset_faces_or_leave_rounds`], as before. Not in the fork.
+    /// Beside a round only the trim tells of, or one between nearly parallel sides
+    /// ([`Beside::OrdinaryFirst`]), that ordinary move goes first, and the stretch where it is refused.
     ///
     /// # Errors
     ///
@@ -7307,12 +7350,19 @@ impl OffsetFacesExecutive {
     ) -> Result<()> {
         // 2. What each stands for, kept, and marks on the faces around it.
         self.keep_and_mark(b, &mut blends)?;
-        let follows_transform = self.cut_rounds == CutRounds::Refused;
-        let mut curved = curved_faces(b)?;
+        let on_cylinders =
+            self.beside_grown == BesideGrown::Cylinder || self.cut_rounds == CutRounds::Refused;
+        let mut curved = if on_cylinders {
+            curved_faces(b)?
+        } else {
+            Vec::new()
+        };
         let with = crate::topology::brep::p1::faces(b, None)?.len();
         // 3. Each taken off, its faces met at the sharp edge.
         self.take_off(k, b, &mut blends)?;
-        curved.extend(curved_faces(b)?);
+        if on_cylinders {
+            curved.extend(curved_faces(b)?);
+        }
         let taken = with.saturating_sub(crate::topology::brep::p1::faces(b, None)?.len());
         let ends = if self.cut_rounds == CutRounds::Refused {
             Some(sharp_ends(b, blends.len())?)
@@ -7327,9 +7377,9 @@ impl OffsetFacesExecutive {
         }
         // (not in the fork, tangency-labs/solidcraft#34093) A cylinder the move grew as a spline
         // is a cylinder again before the rounds go back on: a blend put back against the spline is
-        // refused where one on the cylinder is made. In Offset Face the rounds go back on as they
-        // always have, and beside the cylinders only where that is refused (step 5).
-        if follows_transform {
+        // refused where one on the cylinder is made. Transform Face, and Offset Face made again
+        // ([`Self::offset_faces_on_cylinders`]); any other move puts them back as it always has.
+        if on_cylinders {
             local_operation::keep_analytic(k, b, &curved)?;
         }
         if blends.is_empty() {
@@ -7345,26 +7395,11 @@ impl OffsetFacesExecutive {
             }
         }
         // 5. The sharp edges blended again, all in one call.
-        if follows_transform {
-            self.reblend(k, b, &blends)?;
-        } else {
-            let first = b.with_rollback(|b| self.reblend(k, b, &blends), Result::is_ok);
-            if let Err(first) = first {
-                if first.is_unported_or_cancelled()
-                    || local_operation::keep_analytic(k, b, &curved)?.is_empty()
-                {
-                    return Err(first);
-                }
-                let (refusal, reason, followed) =
-                    (self.refusal, self.reason.clone(), self.followed);
-                match self.reblend(k, b, &blends) {
-                    Err(e) if !stopped(&e) => {
-                        return self.stand_by(first, refusal, reason, followed);
-                    }
-                    r => r?,
-                }
-            }
+        let put_back = self.reblend(k, b, &blends);
+        if put_back.is_err() && !on_cylinders {
+            self.beside_grown = BesideGrown::SplineRefused;
         }
+        put_back?;
         // more new faces than came off are walls where a blend now stops short: a notch whose
         // floor the move brought within the blend's height is left with a square strip under it
         // (a wall the blends only split keeps its mark on both pieces)
@@ -7474,8 +7509,23 @@ fn cylinder_of(s: &Surface) -> Option<(crate::math::Vec3, crate::math::Vec3, f64
 ///
 /// Those of the face queries; an unported or cancelled continuation or trim.
 fn back_on_their_arcs(k: &mut Kernel, b: &mut Brep, rounds: &[Surface]) -> Result<()> {
+    // the narrowest first: of two arcs of one cylinder that hold a face, the other face's is wider
+    let mut narrowest = Vec::with_capacity(rounds.len());
+    for round in rounds {
+        let Some((origin, axis, _)) = cylinder_of(round) else {
+            continue;
+        };
+        let dom = round.natural_uv_domain_with_nurb(k)?;
+        let read = |at| -> Result<crate::math::Vec3> {
+            let p = round.evaluate_point(k, at)? - origin;
+            (p - axis * p.dot(axis)).unitize()
+        };
+        let reach = read(dom.evaluate(0.5, 0.5))?.dot(read(dom.min())?);
+        narrowest.push((reach, round));
+    }
+    narrowest.sort_by(|a, b| b.0.total_cmp(&a.0));
     for f in crate::topology::brep::p1::faces(b, None)? {
-        for round in rounds {
+        for &(_, round) in &narrowest {
             match b.with_rollback(|b| on_its_arc(k, b, f, round), |r| matches!(r, Ok(true))) {
                 Ok(true) => break,
                 Err(e) if e.is_unported_or_cancelled() => return Err(e),
@@ -7530,6 +7580,20 @@ fn on_its_arc(k: &mut Kernel, b: &mut Brep, f: FaceId, round: &Surface) -> Resul
     let (other, z) = read(&surface, trims.max())?;
     let (_, mid) = read(&surface, trims.evaluate(0.5, 0.5))?;
     if [a, mid, z].iter().any(|d| d.dot(middle) < reach - 1e-9) {
+        return Ok(false);
+    }
+    // (and the face's whole arc no longer than the cylinder's: it could else have its ends and its
+    // middle on the cylinder's arc, and reach across the gap between that one's ends)
+    let angle = |d: crate::math::Vec3, e: crate::math::Vec3| det::acos(d.dot(e).clamp(-1.0, 1.0));
+    if angle(a, mid) + angle(mid, z) > 2.0 * angle(middle, end) + 1e-9 {
+        return Ok(false);
+    }
+    // the two facing the same way from the axis: the face keeps its own sense
+    let outward = |s: &Surface, at| -> Result<bool> {
+        let (_, out) = read(s, at)?;
+        Ok(s.evaluate_normal(k, at, Side::Left, Side::Left)?.dot(out) > 0.0)
+    };
+    if outward(&surface, trims.evaluate(0.5, 0.5))? != outward(round, arc.evaluate(0.5, 0.5))? {
         return Ok(false);
     }
     let (_, from) = read(&surface, own.min())?;
@@ -10001,7 +10065,14 @@ mod tests {
                         .unwrap();
                     ex.transform_following(&mut k, &mut b, top, &motion, surface)
                 } else {
+                    // (refused, once more beside the cylinders, as `solidcore-ops` asks)
+                    let before = b.clone_standing_for_self().unwrap();
                     ex.offset_faces(&mut k, &mut b, &[top], 2.0)
+                        .or_else(|first| {
+                            b = before;
+                            ex.offset_faces_on_cylinders(&mut k, &mut b, &[top], 2.0)?
+                                .ok_or(first)
+                        })
                 };
                 assert!(moved.is_ok(), "{deg} deg, transform {transform}: {moved:?}");
                 assert!(crate::topology::brep::p2::is_manifold_solid(&b).unwrap());

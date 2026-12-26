@@ -1012,11 +1012,26 @@ pub fn offset_faces_with(
                             Err(e) => return Ok(Err(status(e, &in_order(order)))),
                         }
                     };
-                    return match (made, contract) {
-                        (Some(made), Contract::Proved) => replace_keeping(k, b, made, expect, kept),
-                        (Some(made), Contract::Closed) => replace_closed(k, b, made, expect),
-                        (None, _) => Ok(Err(refused)),
-                    };
+                    match (made, contract) {
+                        (Some(made), Contract::Proved) => {
+                            return replace_keeping(k, b, made, expect, kept)
+                        }
+                        (Some(made), Contract::Closed) => {
+                            return replace_closed(k, b, made, expect)
+                        }
+                        (None, _) if cancelled => return Ok(Err(refused)),
+                        // (not upstream, tangency-labs/solidcraft#33987) every way to make the move
+                        // is refused: once more, its rounds put back beside true cylinders
+                        (None, _) => {
+                            match exec.offset_faces_on_cylinders(k, b, &picked, distance) {
+                                Ok(Some(())) => {}
+                                Err(e) if e.is_unported_or_cancelled() => {
+                                    return Ok(Err(status(e, &in_order(order))))
+                                }
+                                Ok(None) | Err(_) => return Ok(Err(refused)),
+                            }
+                        }
+                    }
                 }
             }
             rounds_kept.extend(
